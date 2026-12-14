@@ -1,0 +1,93 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust GNU host
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+      - name: MinGW linker
+        shell: pwsh
+        run: |
+          if (Test-Path C:\msys64\mingw64\bin) {
+            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            choco install mingw --no-progress -y
+            "C:\ProgramData\mingw64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Test
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\agent.exe dist\agent.exe
+          Copy-Item manifest.json dist\manifest.json
+          Copy-Item README.md dist\README.md
+          $zip = "dist\agent-$version.zip"
+          Compress-Archive -Path dist\agent.exe, dist\manifest.json, dist\README.md -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  agent-$version.zip" | Out-File -FilePath dist\SHA256SUMS -Encoding ascii
+          Write-Host "agent-$version.zip $hash"
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-windows
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+      - name: GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $target = @()
+          } else {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $tag = "v$version"
+            $target = @('--target', $env:GITHUB_SHA)
+          }
+          $files = @(Get-ChildItem dist -File | Where-Object {
+            $_.Extension -eq '.zip' -or $_.Name -eq 'SHA256SUMS'
+          } | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw "no release assets in dist" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $published = gh release view $tag --json assets --jq '.assets[].name'
+            foreach ($file in $files) {
+              $name = Split-Path $file -Leaf
+              if ($published -contains $name) {
+                Write-Host "$name is already published under $tag; keeping it"
+                continue
+              }
+              gh release upload $tag $file
+              if ($LASTEXITCODE -ne 0) { throw "uploading $name failed" }
+            }
+          } else {
+            gh release create $tag @files --generate-notes --title $tag @target
+          }

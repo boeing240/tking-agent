@@ -1,0 +1,19 @@
+{
+  "id": "agent",
+  "name": "Agent",
+  "version": "0.1.0",
+  "api": 1,
+  "min_tking": "0.10.0",
+  "summary": "AI agent in the terminal with tools, permissions and tking pane context",
+  "author": "boeing240",
+  "homepage": "https://github.com/boeing240/tking-agent",
+  "permissions": ["terminal.read", "terminal.input", "workspace", "dialogs", "notify"],
+  "surfaces": [
+    {
+      "id": "agent",
+      "title": "Agent",
+      "program": "agent.exe",
+      "default_keybind": "ctrl+shift+g"
+    }
+  ]
+}

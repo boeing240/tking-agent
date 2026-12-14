@@ -1,0 +1,160 @@
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agent::config;
+use agent::tui::{InputAction, Tui};
+use agent::{Agent, Options, slash};
+use crossterm::event::{self, Event};
+
+const HELP: &str = "Usage: agent [options]\n\n\
+Options:\n  \
+-c, --continue        resume the latest session for this project\n  \
+    --plan            start in plan mode (read-only tools until accepted)\n  \
+    --config <path>   use a config file instead of %APPDATA%\\tking-agent\\config.json\n  \
+    --set-key <name>  read an API key from stdin and store it in Windows Credential Manager\n  \
+    --delete-key <name> remove a stored API key\n  \
+    --once <prompt>   run one turn without the interactive UI and exit\n  \
+-h, --help            show this help\n  \
+-V, --version         print the version\n";
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("agent: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut options = Options {
+        config_path: config::config_path(),
+        continue_session: false,
+        plan_mode: false,
+    };
+    let mut once: Option<String> = None;
+    let mut set_key: Option<String> = None;
+    let mut delete_key: Option<String> = None;
+    let mut show_help = false;
+    let mut show_version = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => show_help = true,
+            "-V" | "--version" => show_version = true,
+            "-c" | "--continue" => options.continue_session = true,
+            "--plan" => options.plan_mode = true,
+            "--config" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--config needs a path".to_owned())?;
+                options.config_path = PathBuf::from(path);
+            }
+            "--set-key" => {
+                set_key = Some(
+                    args.next()
+                        .ok_or_else(|| "--set-key needs a provider name".to_owned())?,
+                );
+            }
+            "--delete-key" => {
+                delete_key = Some(
+                    args.next()
+                        .ok_or_else(|| "--delete-key needs a provider name".to_owned())?,
+                );
+            }
+            "--once" | "--prompt" => {
+                once = Some(
+                    args.next()
+                        .ok_or_else(|| "--once needs a prompt".to_owned())?,
+                );
+            }
+            other => return Err(format!("unknown argument `{other}`; try --help")),
+        }
+    }
+    if show_help {
+        print!("{HELP}");
+        return Ok(());
+    }
+    if show_version {
+        println!("agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Some(provider) = set_key {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| err.to_string())?;
+        let secret = line.trim().to_owned();
+        if secret.is_empty() {
+            return Err("empty key; nothing stored".to_owned());
+        }
+        config::set_key(&provider, &secret)?;
+        println!("key saved for `{provider}` in Windows Credential Manager");
+        return Ok(());
+    }
+    if let Some(provider) = delete_key {
+        config::delete_key(&provider)?;
+        println!("key removed for `{provider}`");
+        return Ok(());
+    }
+    let mut agent = Agent::new(&options)?;
+    if let Some(prompt) = once {
+        let mut tui = Tui::new();
+        agent.attach_context();
+        if !agent.handle_slash(&prompt, &mut tui) {
+            agent.run_turn(&prompt, &mut tui)?;
+        }
+        agent.shutdown();
+        return Ok(());
+    }
+    let mut tui = Tui::new();
+    let accent = tui.theme.accent;
+    let error_color = tui.theme.error;
+    tui.enter()?;
+    tui.print_styled(&agent::welcome(&agent), accent);
+    agent.update_status(&mut tui);
+    tui.draw_live();
+    let mut exit = false;
+    while !exit {
+        let changed = agent.process_bridge_events(&mut tui);
+        if changed {
+            agent.update_status(&mut tui);
+            tui.draw_live();
+        }
+        if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+            match event::read() {
+                Ok(Event::Key(key)) => match tui.handle_key(key) {
+                    InputAction::Submit(text) => {
+                        tui.clear_live();
+                        if text.trim_start().starts_with('/') {
+                            if !agent.handle_slash(&text, &mut tui) {
+                                tui.print_line(slash::help());
+                            }
+                        } else {
+                            let accent = tui.theme.accent;
+                            tui.print_styled(&format!("> {text}"), accent);
+                            if let Err(err) = agent.run_turn(&text, &mut tui) {
+                                tui.print_styled(&format!("error: {err}"), error_color);
+                            }
+                        }
+                        agent.update_status(&mut tui);
+                        tui.draw_live();
+                    }
+                    InputAction::Cancel | InputAction::None => {
+                        agent.update_status(&mut tui);
+                        tui.draw_live();
+                    }
+                    InputAction::Exit => exit = true,
+                },
+                Ok(Event::Paste(text)) => {
+                    tui.insert_text(&text);
+                    tui.draw_live();
+                }
+                _ => {}
+            }
+        }
+    }
+    tui.leave();
+    agent.shutdown();
+    Ok(())
+}
