@@ -298,10 +298,13 @@ fn tool_edit(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> 
 }
 
 fn display_relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let relative = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&canonical_root))
+        .unwrap_or(path);
+    let text = relative.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("//?/").unwrap_or(&text).to_owned()
 }
 
 fn tool_glob(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {

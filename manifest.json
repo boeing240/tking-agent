@@ -13,7 +13,7 @@
       "id": "agent",
       "title": "Agent",
       "program": "agent.exe",
-      "default_keybind": "ctrl+shift+g"
+      "default_keybind": "ctrl+shift+a"
     }
   ]
 }

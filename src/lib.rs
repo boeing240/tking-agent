@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use serde_json::Value;
 
 use crate::bridge::Bridge;
@@ -37,6 +37,19 @@ use crate::usage::{Usage, estimate_tokens};
 
 pub const COMPACT_TOKEN_LIMIT: u64 = 24_000;
 const MAX_TURN_STEPS: usize = 24;
+
+pub fn debug_log(message: &str) {
+    if let Ok(path) = std::env::var("TKING_AGENT_DEBUG") {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{message}");
+        }
+    }
+}
 
 pub struct Options {
     pub config_path: PathBuf,
@@ -61,14 +74,22 @@ pub struct Agent {
     pub plan_mode: bool,
     pub context: Value,
     pub selection: Option<String>,
+    pub quit_requested: bool,
 }
 
 impl Agent {
     pub fn new(options: &Options) -> Result<Agent, String> {
         let config = Config::load(&options.config_path)?;
+        debug_log("config loaded");
         let provider_name = config.default_provider.clone();
         let provider = provider::create(&config, &provider_name)?;
+        debug_log("provider created");
         let mut bridge = Bridge::connect_from_env()?;
+        debug_log(if bridge.is_some() {
+            "bridge connected"
+        } else {
+            "bridge absent"
+        });
         let mut context = Value::Null;
         let mut selection = None;
         let mut root = std::env::current_dir().map_err(|err| err.to_string())?;
@@ -118,8 +139,10 @@ impl Agent {
             plan_mode: options.plan_mode,
             context,
             selection,
+            quit_requested: false,
         };
         agent.mcp.list_tools();
+        debug_log("mcp tools listed");
         Ok(agent)
     }
 
@@ -445,10 +468,21 @@ impl Agent {
         loop {
             if event::poll(Duration::from_millis(20)).unwrap_or(false)
                 && let Ok(Event::Key(key)) = event::read()
-                && key.code == KeyCode::Esc
+                && key.kind != KeyEventKind::Release
             {
-                cancelled = true;
-                break;
+                if key.code == KeyCode::Esc {
+                    cancelled = true;
+                    break;
+                }
+                if key.code == KeyCode::Char('c')
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                {
+                    cancelled = true;
+                    self.quit_requested = true;
+                    break;
+                }
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => {

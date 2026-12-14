@@ -37,8 +37,10 @@ impl LspManager {
         if self.configs.is_empty() {
             return Err("no language servers configured".to_owned());
         }
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let language = language_id(path);
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let relative = canonical_path.strip_prefix(&canonical_root).unwrap_or(path);
+        let language = language_id(&canonical_path);
         let config = self
             .configs
             .iter()
@@ -47,11 +49,10 @@ impl LspManager {
                     || config
                         .languages
                         .iter()
-                        .any(|item| item == &language || item == &extension(path))
+                        .any(|item| item == &language || item == &extension(&canonical_path))
             })
-            .or_else(|| self.configs.first())
             .cloned()
-            .ok_or_else(|| "no language server configured".to_owned())?;
+            .ok_or_else(|| format!("no language server for {}", relative.display()))?;
         if !self.servers.contains_key(&config.name) {
             let server = LspServer::start(&config, root)?;
             self.servers.insert(config.name.clone(), server);
@@ -60,9 +61,9 @@ impl LspManager {
             .servers
             .get_mut(&config.name)
             .ok_or_else(|| "language server is not running".to_owned())?;
-        let text = std::fs::read_to_string(path)
-            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        let uri = file_uri(path);
+        let text = std::fs::read_to_string(&canonical_path)
+            .map_err(|err| format!("cannot read {}: {err}", canonical_path.display()))?;
+        let uri = file_uri(&canonical_path);
         let version = server.versions.get(&uri).copied().unwrap_or(0) + 1;
         if server.versions.contains_key(&uri) {
             server.notify(

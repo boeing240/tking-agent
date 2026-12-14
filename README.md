@@ -10,7 +10,7 @@ Install from the tking extensions manager (`ctrl+shift+x`) or the CLI:
 tking extension install agent --yes
 ```
 
-Then press `ctrl+shift+g` inside tking to open the agent in a linked split pane. The agent reads the linked pane's cwd, viewport, selection and last command through the tking extension bridge.
+Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane. The agent reads the linked pane's cwd, viewport, selection and last command through the tking extension bridge.
 
 ## Keys and CLI
 
@@ -52,7 +52,7 @@ agent --version
 }
 ```
 
-API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key.
+API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key. `TKING_AGENT_DEBUG=<path>` appends startup diagnostics to a file.
 
 Permission policies: `allow`, `ask` (default for mutating tools: tking dialog when the bridge grants `dialogs`, otherwise an inline prompt), `deny`. Read-only tools default to `allow`.
 

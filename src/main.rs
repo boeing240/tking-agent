@@ -5,7 +5,7 @@ use std::time::Duration;
 use agent::config;
 use agent::tui::{InputAction, Tui};
 use agent::{Agent, Options, slash};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyEventKind};
 
 const HELP: &str = "Usage: agent [options]\n\n\
 Options:\n  \
@@ -19,7 +19,13 @@ Options:\n  \
 -V, --version         print the version\n";
 
 fn main() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        agent::debug_log(&format!("panic: {info}"));
+        default_hook(info);
+    }));
     if let Err(err) = run() {
+        agent::debug_log(&format!("error: {err}"));
         eprintln!("agent: {err}");
         std::process::exit(1);
     }
@@ -98,6 +104,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let mut agent = Agent::new(&options)?;
+    agent::debug_log("agent constructed");
     if let Some(prompt) = once {
         let mut tui = Tui::new();
         agent.attach_context();
@@ -111,7 +118,9 @@ fn run() -> Result<(), String> {
     let accent = tui.theme.accent;
     let error_color = tui.theme.error;
     tui.enter()?;
+    agent::debug_log("tui entered");
     tui.print_styled(&agent::welcome(&agent), accent);
+    agent::debug_log("welcome printed");
     agent.update_status(&mut tui);
     tui.draw_live();
     let mut exit = false;
@@ -123,29 +132,34 @@ fn run() -> Result<(), String> {
         }
         if event::poll(Duration::from_millis(50)).unwrap_or(false) {
             match event::read() {
-                Ok(Event::Key(key)) => match tui.handle_key(key) {
-                    InputAction::Submit(text) => {
-                        tui.clear_live();
-                        if text.trim_start().starts_with('/') {
-                            if !agent.handle_slash(&text, &mut tui) {
-                                tui.print_line(slash::help());
+                Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    match tui.handle_key(key) {
+                        InputAction::Submit(text) => {
+                            tui.clear_live();
+                            if text.trim_start().starts_with('/') {
+                                if !agent.handle_slash(&text, &mut tui) {
+                                    tui.print_line(slash::help());
+                                }
+                            } else {
+                                let accent = tui.theme.accent;
+                                tui.print_styled(&format!("> {text}"), accent);
+                                if let Err(err) = agent.run_turn(&text, &mut tui) {
+                                    tui.print_styled(&format!("error: {err}"), error_color);
+                                }
+                                if agent.quit_requested {
+                                    exit = true;
+                                }
                             }
-                        } else {
-                            let accent = tui.theme.accent;
-                            tui.print_styled(&format!("> {text}"), accent);
-                            if let Err(err) = agent.run_turn(&text, &mut tui) {
-                                tui.print_styled(&format!("error: {err}"), error_color);
-                            }
+                            agent.update_status(&mut tui);
+                            tui.draw_live();
                         }
-                        agent.update_status(&mut tui);
-                        tui.draw_live();
+                        InputAction::Cancel | InputAction::None => {
+                            agent.update_status(&mut tui);
+                            tui.draw_live();
+                        }
+                        InputAction::Exit => exit = true,
                     }
-                    InputAction::Cancel | InputAction::None => {
-                        agent.update_status(&mut tui);
-                        tui.draw_live();
-                    }
-                    InputAction::Exit => exit = true,
-                },
+                }
                 Ok(Event::Paste(text)) => {
                     tui.insert_text(&text);
                     tui.draw_live();

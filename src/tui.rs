@@ -164,7 +164,7 @@ impl Tui {
             paint(&self.prompt, self.theme.accent),
             self.input.replace('\n', "\r\n")
         );
-        let column = self.prompt.chars().count() + self.cursor_before_line();
+        let column = self.cursor_column();
         if column > 0 {
             let _ = execute!(out, MoveRight(column as u16));
         }
@@ -178,6 +178,16 @@ impl Tui {
             Some(index) => before[index + 1..].chars().count(),
             None => before.chars().count(),
         }
+    }
+
+    fn cursor_column(&self) -> usize {
+        let before: String = self.input.chars().take(self.cursor).collect();
+        let prompt_width = if before.contains('\n') {
+            0
+        } else {
+            self.prompt.chars().count()
+        };
+        prompt_width + self.cursor_before_line()
     }
 
     pub fn status_line(&self) -> String {

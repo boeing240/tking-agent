@@ -1,15 +1,20 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+struct Job {
+    line: String,
+    id: u64,
+    done: Sender<Result<Value, String>>,
+}
+
 pub struct Bridge {
-    writer: File,
-    replies: Receiver<Value>,
+    jobs: Sender<Job>,
     events: Receiver<Value>,
     next_id: u64,
     pub surface_id: String,
@@ -45,35 +50,12 @@ impl Bridge {
             .write(true)
             .open(pipe)
             .map_err(|err| format!("cannot open bridge {pipe}: {err}"))?;
-        let reader_file = file
-            .try_clone()
-            .map_err(|err| format!("cannot clone bridge handle: {err}"))?;
-        let (replies_tx, replies) = channel();
+        let (jobs_tx, jobs) = channel::<Job>();
         let (events_tx, events) = channel();
-        thread::spawn(move || {
-            let reader = BufReader::new(reader_file);
-            for line in reader.lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if value.get("event").is_some() {
-                    if events_tx.send(value).is_err() {
-                        break;
-                    }
-                } else if value.get("id").is_some() && replies_tx.send(value).is_err() {
-                    break;
-                }
-            }
-        });
-        let bridge = Bridge {
-            writer: file,
-            replies,
+        thread::spawn(move || io_loop(file, jobs, events_tx));
+        let _ = token;
+        Ok(Bridge {
+            jobs: jobs_tx,
             events,
             next_id: 0,
             surface_id: String::new(),
@@ -83,9 +65,7 @@ impl Bridge {
             permissions: Vec::new(),
             theme: HashMap::new(),
             theme_changed: false,
-        };
-        let _ = token;
-        Ok(bridge)
+        })
     }
 
     fn hello(&mut self) -> Result<(), String> {
@@ -128,32 +108,16 @@ impl Bridge {
         self.next_id += 1;
         let id = self.next_id;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
-        self.writer
-            .write_all(line.as_bytes())
-            .and_then(|_| self.writer.write_all(b"\n"))
-            .and_then(|_| self.writer.flush())
-            .map_err(|err| format!("bridge write failed: {err}"))?;
-        loop {
-            match self.replies.recv_timeout(Duration::from_secs(300)) {
-                Ok(value) => {
-                    if value["id"].as_u64() != Some(id) {
-                        continue;
-                    }
-                    if let Some(error) = value.get("error").and_then(Value::as_str) {
-                        return Err(error.to_owned());
-                    }
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!("bridge request `{method}` timed out"));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err("bridge closed".to_owned());
-                }
-            }
+        let (done, reply) = channel();
+        self.jobs
+            .send(Job { line, id, done })
+            .map_err(|_| "bridge closed".to_owned())?;
+        match reply.recv_timeout(Duration::from_secs(300)) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => Err(format!("bridge request {method} timed out")),
+            Err(RecvTimeoutError::Disconnected) => Err("bridge closed".to_owned()),
         }
     }
-
     pub fn poll_event(&self) -> Option<Value> {
         self.events.try_recv().ok()
     }
@@ -213,6 +177,52 @@ impl Bridge {
     }
 }
 
+fn io_loop(file: File, jobs: Receiver<Job>, events: Sender<Value>) {
+    let mut reader = BufReader::new(file);
+    while let Ok(job) = jobs.recv() {
+        let written = reader
+            .get_mut()
+            .write_all(job.line.as_bytes())
+            .and_then(|_| reader.get_mut().write_all(b"\n"))
+            .and_then(|_| reader.get_mut().flush());
+        if let Err(err) = written {
+            let _ = job.done.send(Err(format!("bridge write failed: {err}")));
+            return;
+        }
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = job.done.send(Err("bridge closed".to_owned()));
+                    return;
+                }
+                Ok(_) => {}
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if value.get("event").is_some() {
+                if events.send(value).is_err() {
+                    return;
+                }
+                continue;
+            }
+            if value["id"].as_u64() != Some(job.id) {
+                continue;
+            }
+            let outcome = match value.get("error").and_then(Value::as_str) {
+                Some(error) => Err(error.to_owned()),
+                None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let _ = job.done.send(outcome);
+            break;
+        }
+    }
+}
 pub fn summarize_result(value: &Value, limit: usize) -> String {
     let text = value.to_string();
     if text.chars().count() <= limit {
