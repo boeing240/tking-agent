@@ -79,6 +79,43 @@ pub enum InputAction {
     Exit,
 }
 
+/// Where the cursor sits inside the live region and how tall the input area
+/// is, for a terminal `width` cells wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveLayout {
+    /// Rows between the status row and the cursor's row.
+    cursor_row: usize,
+    /// Column of the cursor inside its row.
+    cursor_column: usize,
+    /// Rows the input area (prompt and input) spans.
+    rows: usize,
+    /// Column where the input ends; `width` means the last row is full.
+    end_column: usize,
+}
+
+/// Cells a character takes in the terminal: control characters take none and
+/// East Asian wide characters take two.
+fn char_width(ch: char) -> usize {
+    let code = ch as u32;
+    if code < 0x20 || (0x7f..0xa0).contains(&code) {
+        return 0;
+    }
+    if (0x300..=0x36f).contains(&code) || (0x200b..=0x200f).contains(&code) || code == 0xfe0f {
+        return 0;
+    }
+    let wide = (0x1100..=0x115f).contains(&code)
+        || (0x2e80..=0xa4cf).contains(&code)
+        || (0xac00..=0xd7a3).contains(&code)
+        || (0xf900..=0xfaff).contains(&code)
+        || (0xfe30..=0xfe4f).contains(&code)
+        || (0xff00..=0xff60).contains(&code)
+        || (0xffe0..=0xffe6).contains(&code)
+        || (0x1f300..=0x1f64f).contains(&code)
+        || (0x1f900..=0x1f9ff).contains(&code)
+        || (0x20000..=0x3fffd).contains(&code);
+    if wide { 2 } else { 1 }
+}
+
 pub struct Tui {
     pub theme: Theme,
     pub prompt: String,
@@ -141,14 +178,8 @@ impl Tui {
         if !self.live_drawn {
             return;
         }
-        let mut out = stdout();
-        let _ = execute!(
-            out,
-            MoveUp(2),
-            MoveToColumn(0),
-            Clear(ClearType::FromCursorDown)
-        );
-        let _ = out.flush();
+        let sequence = self.live_clear_sequence(self.terminal_width());
+        self.write_out(&sequence);
         self.live_drawn = false;
     }
 
@@ -156,50 +187,121 @@ impl Tui {
         if self.live_drawn {
             self.clear_live();
         }
-        let status_line = self.status_line();
-        let mut out = stdout();
-        let _ = write!(
-            out,
-            "\r{status_line}\x1b[K\r\n{}{}\x1b[K\r",
-            paint(&self.prompt, self.theme.accent),
-            self.input.replace('\n', "\r\n")
-        );
-        let column = self.cursor_column();
-        if column > 0 {
-            let _ = execute!(out, MoveRight(column as u16));
-        }
-        let _ = out.flush();
+        let sequence = self.live_draw_sequence(self.terminal_width());
+        self.write_out(&sequence);
         self.live_drawn = true;
     }
 
-    fn cursor_before_line(&self) -> usize {
-        let before: String = self.input.chars().take(self.cursor).collect();
-        match before.rfind('\n') {
-            Some(index) => before[index + 1..].chars().count(),
-            None => before.chars().count(),
+    /// The terminal width in cells.
+    fn terminal_width(&self) -> usize {
+        crossterm::terminal::size()
+            .map(|(cols, _)| cols as usize)
+            .unwrap_or(80)
+            .max(1)
+    }
+
+    /// Where the cursor sits inside the live region and how tall the input
+    /// area is, for a terminal `width` cells wide.
+    fn live_layout(&self, width: usize) -> LiveLayout {
+        let width = width.max(1);
+        let prompt = self.prompt.chars().count();
+        let target = prompt + self.cursor;
+        let mut row = 0usize;
+        let mut column = 0usize;
+        let mut cursor = None;
+        for (consumed, ch) in self.prompt.chars().chain(self.input.chars()).enumerate() {
+            if consumed == target {
+                cursor = Some((row, column.min(width - 1)));
+            }
+            if ch == '\n' {
+                row += 1;
+                column = 0;
+                continue;
+            }
+            let cell = char_width(ch);
+            if column + cell > width {
+                row += 1;
+                column = 0;
+            }
+            column += cell;
+        }
+        let (cursor_row, cursor_column) = cursor.unwrap_or((row, column.min(width - 1)));
+        LiveLayout {
+            cursor_row,
+            cursor_column,
+            rows: row + 1,
+            end_column: column.min(width),
         }
     }
 
-    fn cursor_column(&self) -> usize {
-        let before: String = self.input.chars().take(self.cursor).collect();
-        let prompt_width = if before.contains('\n') {
-            0
-        } else {
-            self.prompt.chars().count()
-        };
-        prompt_width + self.cursor_before_line()
+    /// The escape sequence that erases the live region and leaves the cursor
+    /// on the status row.
+    fn live_clear_sequence(&self, width: usize) -> String {
+        let layout = self.live_layout(width);
+        let mut out = Vec::new();
+        let _ = execute!(
+            out,
+            MoveUp((1 + layout.cursor_row).min(u16::MAX as usize) as u16),
+            MoveToColumn(0),
+            Clear(ClearType::FromCursorDown)
+        );
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The escape sequence that paints the status row and the input area,
+    /// leaving the cursor at its editing position.
+    fn live_draw_sequence(&self, width: usize) -> String {
+        let (status_line, status_width) = self.status_line_with_width(width);
+        let layout = self.live_layout(width);
+        let mut text = String::from("\r");
+        text.push_str(&status_line);
+        if status_width < width {
+            text.push_str("\x1b[K");
+        }
+        text.push_str("\r\n");
+        text.push_str(&paint(&self.prompt, self.theme.accent));
+        text.push_str(&self.input.replace('\n', "\r\n"));
+        if layout.end_column < width {
+            text.push_str("\x1b[K");
+        }
+        text.push('\r');
+        let up = layout.rows - 1 - layout.cursor_row;
+        if up > 0 {
+            let mut out = Vec::new();
+            let _ = execute!(out, MoveUp(up.min(u16::MAX as usize) as u16));
+            text.push_str(&String::from_utf8_lossy(&out));
+        }
+        if layout.cursor_column > 0 {
+            let mut out = Vec::new();
+            let _ = execute!(
+                out,
+                MoveRight(layout.cursor_column.min(u16::MAX as usize) as u16)
+            );
+            text.push_str(&String::from_utf8_lossy(&out));
+        }
+        text
+    }
+
+    fn status_line_with_width(&self, width: usize) -> (String, usize) {
+        let total: usize = self.status.chars().map(char_width).sum();
+        if total <= width {
+            return (paint(&self.status, self.theme.dim), total);
+        }
+        let mut plain = String::new();
+        let mut used = 0usize;
+        for ch in self.status.chars() {
+            let cell = char_width(ch);
+            if used + cell > width {
+                break;
+            }
+            used += cell;
+            plain.push(ch);
+        }
+        (plain, used)
     }
 
     pub fn status_line(&self) -> String {
-        let width = crossterm::terminal::size()
-            .map(|(cols, _)| cols as usize)
-            .unwrap_or(80);
-        let plain = self.status.clone();
-        if plain.chars().count() > width {
-            plain.chars().take(width).collect()
-        } else {
-            paint(&plain, self.theme.dim)
-        }
+        self.status_line_with_width(self.terminal_width()).0
     }
 
     pub fn print_line(&mut self, text: &str) {
@@ -437,6 +539,65 @@ mod tests {
         assert_eq!(tui.input, "second");
         tui.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(tui.input, "draft");
+    }
+
+    #[test]
+    fn the_live_region_stays_on_the_status_row_while_typing() {
+        let mut tui = Tui::new();
+        tui.status = "agent status".to_owned();
+        for ch in "ыыыыы".chars() {
+            tui.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+            let clear = tui.live_clear_sequence(80);
+            assert!(
+                clear.contains("\x1b[1A"),
+                "the clear moves up one row to the status line: {clear:?}"
+            );
+            assert!(
+                !clear.contains("\x1b[2A"),
+                "the clear must not climb above the status line: {clear:?}"
+            );
+            let draw = tui.live_draw_sequence(80);
+            assert!(
+                !draw.contains("\x1b[1A"),
+                "draw stays on its rows: {draw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_layout_tracks_wrapped_and_multiline_input() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "привет");
+        let layout = tui.live_layout(80);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (0, 8));
+        assert_eq!(layout.rows, 1);
+
+        tui.input = "1234567890123".to_owned();
+        tui.cursor = 13;
+        let layout = tui.live_layout(10);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 5));
+        assert_eq!(layout.rows, 2);
+        assert!(tui.live_clear_sequence(10).contains("\x1b[2A"));
+
+        tui.input = "ab\ncd".to_owned();
+        tui.cursor = 5;
+        let layout = tui.live_layout(80);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 2));
+        assert_eq!(layout.rows, 2);
+        tui.cursor = 1;
+        let layout = tui.live_layout(80);
+        assert_eq!((layout.cursor_row, layout.cursor_column), (0, 3));
+        assert!(tui.live_clear_sequence(80).contains("\x1b[1A"));
+        assert!(tui.live_draw_sequence(80).contains("\x1b[1A"));
+    }
+
+    #[test]
+    fn status_is_truncated_by_cells_not_chars() {
+        let mut tui = Tui::new();
+        tui.status = "日本語のステータス".to_owned();
+        let (line, width) = tui.status_line_with_width(9);
+        assert_eq!(width, 8);
+        assert_eq!(line, "日本語の");
     }
 
     #[test]
