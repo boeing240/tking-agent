@@ -173,6 +173,16 @@ fn credential_target(provider: &str) -> String {
     format!("tking-agent:{provider}")
 }
 
+/// The credential target as a NUL-terminated UTF-16 string; `CredWriteW`
+/// and `CredReadW` both read it as a C string, so the terminator is part of
+/// the name.
+fn credential_target_utf16(provider: &str) -> Vec<u16> {
+    credential_target(provider)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 pub fn key_for(provider: &str) -> Option<String> {
     if let Ok(value) = std::env::var(format!(
         "TKING_AGENT_KEY_{}",
@@ -181,10 +191,7 @@ pub fn key_for(provider: &str) -> Option<String> {
     {
         return Some(value);
     }
-    let target: Vec<u16> = credential_target(provider)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let target = credential_target_utf16(provider);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     // SAFETY: `target` is a valid NUL-terminated UTF-16 string and the out
     // pointer is valid for the call.
@@ -218,7 +225,7 @@ pub fn key_for(provider: &str) -> Option<String> {
 }
 
 pub fn set_key(provider: &str, secret: &str) -> Result<(), String> {
-    let mut target: Vec<u16> = credential_target(provider).encode_utf16().collect();
+    let mut target = credential_target_utf16(provider);
     let mut blob = secret.as_bytes().to_vec();
     let credential = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
@@ -234,10 +241,7 @@ pub fn set_key(provider: &str, secret: &str) -> Result<(), String> {
 }
 
 pub fn delete_key(provider: &str) -> Result<(), String> {
-    let target: Vec<u16> = credential_target(provider)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let target = credential_target_utf16(provider);
     // SAFETY: `target` is a valid NUL-terminated UTF-16 string.
     unsafe {
         windows::Win32::Security::Credentials::CredDeleteW(
@@ -292,5 +296,17 @@ mod tests {
         let a = sessions_dir(Path::new("C:\\Work\\Demo"));
         let b = sessions_dir(Path::new("c:\\work\\demo"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn credential_targets_end_with_a_nul() {
+        let target = credential_target_utf16("starimg");
+        assert_eq!(
+            target.last(),
+            Some(&0),
+            "CredWriteW and CredReadW need a C string"
+        );
+        let name = String::from_utf16(&target[..target.len() - 1]).expect("utf16");
+        assert_eq!(name, "tking-agent:starimg");
     }
 }
