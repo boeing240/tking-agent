@@ -143,9 +143,11 @@ fn run() -> Result<(), String> {
                             } else {
                                 let accent = tui.theme.accent;
                                 tui.print_styled(&format!("> {text}"), accent);
+                                tui.begin_turn();
                                 if let Err(err) = agent.run_turn(&text, &mut tui) {
                                     tui.print_styled(&format!("error: {err}"), error_color);
                                 }
+                                tui.end_turn();
                                 if agent.quit_requested {
                                     exit = true;
                                 }

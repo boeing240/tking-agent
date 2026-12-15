@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod cancel;
 pub mod config;
 pub mod lsp;
 pub mod mcp;
@@ -372,6 +373,7 @@ impl Agent {
     }
 
     pub fn run_turn(&mut self, prompt: &str, tui: &mut Tui) -> Result<(), String> {
+        cancel::reset();
         let content = quote_selection(prompt, self.selection.as_deref());
         let user_message = Message::user(content);
         self.session.append(&user_message)?;
@@ -428,6 +430,10 @@ impl Agent {
                 tui.print_styled(&format!("● {summary}"), tui.theme.accent);
             }
             let outcomes = self.run_calls(&calls, tui);
+            if cancel::requested() {
+                tui.print_line("[cancelled]");
+                return Ok(());
+            }
             for (call, outcome) in calls.iter().zip(outcomes) {
                 render_outcome(tui, &outcome);
                 let mut content = outcome.content;
@@ -529,6 +535,8 @@ impl Agent {
                 turn_output = estimate_tokens(&out);
             }
             self.usage.add(turn_input, turn_output);
+            self.update_status(tui);
+            tui.refresh_footer();
         }
         Ok((text, calls, cancelled))
     }
@@ -537,6 +545,9 @@ impl Agent {
         let mut outcomes: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
         let mut parallel: Vec<(usize, String)> = Vec::new();
         for (index, call) in calls.iter().enumerate() {
+            if cancel::requested() {
+                break;
+            }
             match self.authorize(call, tui) {
                 Ok(()) => {
                     if call.name == "task" {
@@ -559,36 +570,39 @@ impl Agent {
             let provider = Arc::clone(&self.provider);
             let config = self.config.clone();
             let root = self.root.clone();
-            let results: Vec<(usize, ToolOutcome)> = thread::scope(|scope| {
-                let handles: Vec<_> = parallel
-                    .iter()
-                    .map(|(index, prompt)| {
-                        let provider = Arc::clone(&provider);
-                        let config = config.clone();
-                        let root = root.clone();
-                        let index = *index;
-                        let prompt = prompt.clone();
-                        scope.spawn(move || {
-                            let outcome = match subagent::run(&prompt, &provider, &config, &root) {
-                                Ok(text) => ToolOutcome::ok(text),
-                                Err(err) => ToolOutcome::err(err),
-                            };
-                            (index, outcome)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok())
-                    .collect()
-            });
-            for (index, outcome) in results {
-                outcomes[index] = Some(outcome);
+            let (tx, rx) = mpsc::channel();
+            let total = parallel.len();
+            for (index, prompt) in parallel {
+                let provider = Arc::clone(&provider);
+                let config = config.clone();
+                let root = root.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let outcome = match subagent::run(&prompt, &provider, &config, &root) {
+                        Ok(text) => ToolOutcome::ok(text),
+                        Err(err) => ToolOutcome::err(err),
+                    };
+                    let _ = tx.send((index, outcome));
+                });
+            }
+            let mut received = 0;
+            while received < total {
+                if cancel::poll() {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok((index, outcome)) => {
+                        outcomes[index] = Some(outcome);
+                        received += 1;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         outcomes
             .into_iter()
-            .map(|outcome| outcome.unwrap_or_else(|| ToolOutcome::err("tool did not run")))
+            .map(|outcome| outcome.unwrap_or_else(|| ToolOutcome::err("cancelled")))
             .collect()
     }
 
@@ -651,6 +665,7 @@ impl Agent {
                 bridge: self.bridge.as_mut(),
                 todos: &mut self.todos,
                 background: &mut self.background,
+                interactive: true,
             };
             tools::execute(&call.name, &args, &mut ctx)
         };

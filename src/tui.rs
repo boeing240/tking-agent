@@ -127,6 +127,10 @@ pub struct Tui {
     stashed: String,
     live_drawn: bool,
     raw: bool,
+    turn_active: bool,
+    footer_drawn: bool,
+    footer_below: bool,
+    stream_col: usize,
 }
 
 impl Default for Tui {
@@ -148,6 +152,10 @@ impl Tui {
             stashed: String::new(),
             live_drawn: false,
             raw: false,
+            turn_active: false,
+            footer_drawn: false,
+            footer_below: false,
+            stream_col: 0,
         }
     }
 
@@ -175,12 +183,124 @@ impl Tui {
     }
 
     pub fn clear_live(&mut self) {
+        self.clear_footer();
         if !self.live_drawn {
             return;
         }
         let sequence = self.live_clear_sequence(self.terminal_width());
         self.write_out(&sequence);
         self.live_drawn = false;
+    }
+
+    /// Starts a turn: the status row stays on screen as a footer below the
+    /// streamed answer until the turn ends.
+    pub fn begin_turn(&mut self) {
+        self.turn_active = true;
+        self.stream_col = 0;
+        self.draw_footer();
+    }
+
+    /// Ends a turn and removes the footer, leaving the cursor where the next
+    /// live region should be drawn.
+    pub fn end_turn(&mut self) {
+        self.turn_active = false;
+        self.clear_footer();
+        if self.stream_col > 0 {
+            self.write_out("\r\n");
+            self.stream_col = 0;
+        }
+    }
+
+    /// Repaints the footer in place, e.g. after the status text changed.
+    pub fn refresh_footer(&mut self) {
+        if !self.footer_drawn {
+            return;
+        }
+        let width = self.terminal_width().max(1);
+        let line = self.footer_line(width);
+        self.write_out(&format!("\r{line}"));
+    }
+
+    fn footer_line(&self, width: usize) -> String {
+        let (status_line, status_width) = self.status_line_with_width(width);
+        let mut text = String::from("\r");
+        text.push_str(&status_line);
+        if status_width < width {
+            text.push_str("\x1b[K");
+        }
+        text
+    }
+
+    fn draw_footer(&mut self) {
+        if self.footer_drawn {
+            return;
+        }
+        let width = self.terminal_width().max(1);
+        self.footer_below = self.stream_col > 0;
+        if self.footer_below {
+            self.write_out("\r\n");
+        }
+        let line = self.footer_line(width);
+        self.write_out(&line);
+        self.footer_drawn = true;
+    }
+
+    fn clear_footer(&mut self) {
+        if !self.footer_drawn {
+            return;
+        }
+        let mut out = Vec::new();
+        let _ = execute!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown));
+        if self.footer_below {
+            let _ = execute!(out, MoveUp(1));
+        }
+        if self.stream_col > 0 {
+            let _ = execute!(
+                out,
+                MoveRight(self.stream_col.min(u16::MAX as usize) as u16)
+            );
+        }
+        self.write_out(&String::from_utf8_lossy(&out));
+        self.footer_drawn = false;
+    }
+
+    /// Converts streamed text to terminal output and advances `stream_col`,
+    /// including wrapping and the pending-wrap state of a full row.
+    fn advance_stream(&mut self, text: &str, width: usize) -> String {
+        let width = width.max(1);
+        let mut col = self.stream_col;
+        let mut out = String::new();
+        for ch in text.chars() {
+            if ch == '\n' {
+                out.push_str("\r\n");
+                col = 0;
+                continue;
+            }
+            if ch == '\r' {
+                out.push('\r');
+                col = 0;
+                continue;
+            }
+            let cell = char_width(ch);
+            if cell == 0 {
+                out.push(ch);
+                continue;
+            }
+            if col >= width {
+                col = 0;
+            }
+            if col + cell > width {
+                col = 0;
+            }
+            out.push(ch);
+            col += cell;
+        }
+        if col >= width {
+            out.push_str("\r\n");
+            col = 0;
+        }
+        self.stream_col = col;
+        out
     }
 
     pub fn draw_live(&mut self) {
@@ -304,25 +424,58 @@ impl Tui {
         self.status_line_with_width(self.terminal_width()).0
     }
 
+    fn write_turn_line(&mut self, converted: &str) {
+        self.clear_footer();
+        if self.stream_col > 0 {
+            self.write_out("\r\n");
+            self.stream_col = 0;
+        }
+        self.write_out(&format!("{converted}\r\n"));
+        self.draw_footer();
+    }
+
     pub fn print_line(&mut self, text: &str) {
-        self.clear_live();
         let converted = text.replace('\n', "\r\n");
+        if self.turn_active {
+            self.write_turn_line(&converted);
+            return;
+        }
+        self.clear_live();
         self.write_out(&format!("{converted}\r\n"));
     }
 
     pub fn print_styled(&mut self, text: &str, color: Option<Rgb>) {
-        self.clear_live();
         let converted = text.replace('\n', "\r\n");
+        if self.turn_active {
+            self.write_turn_line(&paint(&converted, color));
+            return;
+        }
+        self.clear_live();
         self.write_out(&format!("{}\r\n", paint(&converted, color)));
     }
 
     pub fn stream_chunk(&mut self, text: &str) {
+        if self.turn_active {
+            self.clear_footer();
+            let width = self.terminal_width().max(1);
+            let converted = self.advance_stream(text, width);
+            self.write_out(&converted);
+            self.draw_footer();
+            return;
+        }
         self.clear_live();
         let converted = text.replace('\n', "\r\n");
         self.write_out(&converted);
     }
 
     pub fn end_stream(&mut self) {
+        if self.turn_active {
+            self.clear_footer();
+            self.write_out("\r\n");
+            self.stream_col = 0;
+            self.draw_footer();
+            return;
+        }
         self.write_out("\r\n");
     }
 
@@ -338,6 +491,10 @@ impl Tui {
         let _ = stdin().read_line(&mut line);
         if self.raw {
             let _ = enable_raw_mode();
+        }
+        self.stream_col = 0;
+        if self.turn_active {
+            self.draw_footer();
         }
         matches!(line.trim().chars().next(), Some('y' | 'Y'))
     }
@@ -496,6 +653,20 @@ mod tests {
         for ch in text.chars() {
             tui.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
+    }
+
+    #[test]
+    fn stream_tracks_wrapping_and_normalizes_a_full_row() {
+        let mut tui = Tui::new();
+        let out = tui.advance_stream("абвгд", 5);
+        assert_eq!(out, "абвгд\r\n");
+        assert_eq!(tui.stream_col, 0);
+        let out = tui.advance_stream("абвгде", 5);
+        assert_eq!(out, "абвгде");
+        assert_eq!(tui.stream_col, 1);
+        let out = tui.advance_stream("a\nb", 8);
+        assert_eq!(out, "a\r\nb");
+        assert_eq!(tui.stream_col, 1);
     }
 
     #[test]

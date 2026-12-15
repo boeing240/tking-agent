@@ -112,10 +112,23 @@ impl Bridge {
         self.jobs
             .send(Job { line, id, done })
             .map_err(|_| "bridge closed".to_owned())?;
-        match reply.recv_timeout(Duration::from_secs(300)) {
-            Ok(outcome) => outcome,
-            Err(RecvTimeoutError::Timeout) => Err(format!("bridge request {method} timed out")),
-            Err(RecvTimeoutError::Disconnected) => Err("bridge closed".to_owned()),
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            if crate::cancel::poll() {
+                return Err("cancelled".to_owned());
+            }
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or(Duration::ZERO);
+            match reply.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(outcome) => return outcome,
+                Err(RecvTimeoutError::Timeout) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("bridge request {method} timed out"));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err("bridge closed".to_owned()),
+            }
         }
     }
     pub fn poll_event(&self) -> Option<Value> {

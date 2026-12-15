@@ -478,6 +478,46 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Splits the response byte stream into SSE lines. Decoding waits for a whole
+/// line, so a multi-byte UTF-8 character split across two reads is not
+/// replaced with U+FFFD.
+struct SseBuffer {
+    pending: Vec<u8>,
+}
+
+impl SseBuffer {
+    fn new() -> SseBuffer {
+        SseBuffer {
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(index) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=index).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            lines.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        lines
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut line = std::mem::take(&mut self.pending);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+}
+
 struct Handle(*mut std::ffi::c_void);
 
 impl Drop for Handle {
@@ -564,9 +604,9 @@ fn post_sse(
             &mut status_len,
             std::ptr::null_mut(),
         );
-        let mut buffer = [0u8; 4096];
-        let mut pending = String::new();
-        let mut error_body = String::new();
+        let mut buffer = [0u8; 512];
+        let mut lines = SseBuffer::new();
+        let mut error_body: Vec<u8> = Vec::new();
         loop {
             let mut read = 0u32;
             WinHttpReadData(
@@ -579,26 +619,26 @@ fn post_sse(
             if read == 0 {
                 break;
             }
-            let chunk = String::from_utf8_lossy(&buffer[..read as usize]);
-            pending.push_str(&chunk);
+            let chunk = &buffer[..read as usize];
             if status >= 400 {
-                error_body.push_str(&chunk);
+                error_body.extend_from_slice(chunk);
                 continue;
             }
-            while let Some(index) = pending.find('\n') {
-                let line = pending[..index].trim_end_matches('\r').to_owned();
-                pending.drain(..=index);
+            for line in lines.push(chunk) {
                 on_line(&line)?;
             }
         }
         if status >= 400 {
+            let body = String::from_utf8_lossy(&error_body);
             return Err(format!(
                 "HTTP {status}: {}",
-                error_body.trim().chars().take(400).collect::<String>()
+                body.trim().chars().take(400).collect::<String>()
             ));
         }
-        if !pending.trim().is_empty() {
-            on_line(pending.trim_end_matches('\r'))?;
+        if let Some(line) = lines.finish()
+            && !line.trim().is_empty()
+        {
+            on_line(&line)?;
         }
     }
     Ok(())
@@ -764,6 +804,18 @@ pub mod tests {
         assert!(captured.contains("anthropic-version: 2023-06-01"));
         assert!(captured.contains("\"input_schema\""));
         assert!(captured.contains("\"system\":\"be brief\""));
+    }
+
+    #[test]
+    fn sse_buffer_keeps_a_character_split_across_reads() {
+        let text = "data: {\"t\":\"привет\"}\r\n";
+        let bytes = text.as_bytes();
+        let split = bytes.iter().position(|&byte| byte >= 0x80).unwrap() + 1;
+        let mut buffer = SseBuffer::new();
+        assert!(buffer.push(&bytes[..split]).is_empty());
+        let lines = buffer.push(&bytes[split..]);
+        assert_eq!(lines, vec!["data: {\"t\":\"привет\"}".to_owned()]);
+        assert!(!lines[0].contains('\u{fffd}'));
     }
 
     #[test]

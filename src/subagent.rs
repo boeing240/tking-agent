@@ -1,8 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::cancel;
 use crate::config::{Config, Policy};
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall};
 use crate::tools::{self, BackgroundTasks, TodoItem, ToolContext, ToolOutcome};
@@ -28,6 +32,9 @@ pub fn run(
     let mut background = BackgroundTasks::default();
     let mut last_text = String::new();
     for _ in 0..SUBAGENT_STEPS {
+        if cancel::requested() {
+            return Err("cancelled".to_owned());
+        }
         let request = Request {
             model: provider.model().to_owned(),
             messages: messages.clone(),
@@ -36,11 +43,16 @@ pub fn run(
         };
         let mut text = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
-        provider.stream(&request, &mut |event| match event {
-            StreamEvent::Text(chunk) => text.push_str(&chunk),
-            StreamEvent::ToolCall(call) => calls.push(call),
-            StreamEvent::Usage { .. } | StreamEvent::Done => {}
-        })?;
+        for event in stream_step(provider, &request)? {
+            match event {
+                StreamEvent::Text(chunk) => text.push_str(&chunk),
+                StreamEvent::ToolCall(call) => calls.push(call),
+                StreamEvent::Usage { .. } | StreamEvent::Done => {}
+            }
+        }
+        if cancel::requested() {
+            return Err("cancelled".to_owned());
+        }
         let mut assistant = Message::assistant(text.clone());
         assistant.tool_calls = calls.clone();
         messages.push(assistant);
@@ -49,6 +61,9 @@ pub fn run(
         }
         last_text = text;
         for call in calls {
+            if cancel::requested() {
+                return Err("cancelled".to_owned());
+            }
             let outcome = run_call(&call, config, root, &mut todos, &mut background);
             let mut content = outcome.content;
             if content.chars().count() > 8000 {
@@ -64,6 +79,36 @@ pub fn run(
     })
 }
 
+fn stream_step(
+    provider: &Arc<dyn Provider>,
+    request: &Request,
+) -> Result<Vec<StreamEvent>, String> {
+    let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
+    let provider = Arc::clone(provider);
+    let request = request.clone();
+    thread::spawn(move || {
+        let result = provider.stream(&request, &mut |event| {
+            let _ = tx.send(Ok(event));
+        });
+        if let Err(err) = result {
+            let _ = tx.send(Err(err));
+        }
+    });
+    let mut events = Vec::new();
+    loop {
+        if cancel::requested() {
+            return Err("cancelled".to_owned());
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(StreamEvent::Done)) => return Ok(events),
+            Ok(Ok(event)) => events.push(event),
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(events),
+        }
+    }
+}
+
 fn run_call(
     call: &ToolCall,
     config: &Config,
@@ -71,6 +116,9 @@ fn run_call(
     todos: &mut Vec<TodoItem>,
     background: &mut BackgroundTasks,
 ) -> ToolOutcome {
+    if cancel::requested() {
+        return ToolOutcome::err("cancelled");
+    }
     match config.policy(&call.name) {
         Policy::Deny => ToolOutcome::err("permission denied"),
         Policy::Ask => ToolOutcome::err(format!(
@@ -91,6 +139,7 @@ fn run_call(
                 bridge: None,
                 todos,
                 background,
+                interactive: false,
             };
             tools::execute(&call.name, &args, &mut ctx)
         }

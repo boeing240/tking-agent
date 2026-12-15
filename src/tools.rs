@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
+use crate::cancel;
 use crate::config::Config;
 use crate::provider::ToolSpec;
 use crate::{memory, skills};
@@ -111,8 +112,7 @@ impl BackgroundTasks {
             .tasks
             .get_mut(&id)
             .ok_or_else(|| format!("no background task {id}"))?;
-        let _ = task.child.kill();
-        let _ = task.child.wait();
+        kill_tree(&mut task.child);
         task.status = Some("killed".to_owned());
         Ok(format!("killed task {id}"))
     }
@@ -120,22 +120,80 @@ impl BackgroundTasks {
     pub fn kill_all(&mut self) {
         for task in self.tasks.values_mut() {
             if task.status.is_none() {
-                let _ = task.child.kill();
-                let _ = task.child.wait();
+                kill_tree(&mut task.child);
             }
         }
+    }
+}
+
+fn kill_tree(child: &mut Child) {
+    let pid = child.id().to_string();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn new() -> Utf8Stream {
+        Utf8Stream {
+            pending: Vec::new(),
+        }
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if let Ok(text) = std::str::from_utf8(&self.pending[..valid]) {
+                        out.push_str(text);
+                    }
+                    match err.error_len() {
+                        Some(len) => {
+                            out.push('\u{fffd}');
+                            self.pending.drain(..valid + len);
+                        }
+                        None => {
+                            self.pending.drain(..valid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
 fn spawn_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<String>>) {
     thread::spawn(move || {
         let mut buffer = [0u8; 1024];
+        let mut decoder = Utf8Stream::new();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if let Ok(mut guard) = output.lock() {
-                        guard.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    let text = decoder.decode(&buffer[..read]);
+                    if !text.is_empty()
+                        && let Ok(mut guard) = output.lock()
+                    {
+                        guard.push_str(&text);
                     }
                 }
             }
@@ -155,6 +213,7 @@ pub struct ToolContext<'a> {
     pub bridge: Option<&'a mut Bridge>,
     pub todos: &'a mut Vec<TodoItem>,
     pub background: &'a mut BackgroundTasks,
+    pub interactive: bool,
 }
 
 pub fn execute(call_name: &str, args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
@@ -452,6 +511,9 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut finished = None;
         while Instant::now() < deadline {
+            if cancel::poll() {
+                return Err("cancelled".to_owned());
+            }
             if let Some(event) = bridge.poll_event() {
                 if event["event"].as_str() == Some("command_finished") {
                     let pane = event["params"]["pane"].as_u64();
@@ -497,10 +559,20 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         .and_then(Value::as_u64)
         .unwrap_or(30_000)
         .clamp(1_000, 600_000);
-    run_shell_blocking(&ctx.root, &command, Duration::from_millis(timeout_ms))
+    run_shell_blocking(
+        &ctx.root,
+        &command,
+        Duration::from_millis(timeout_ms),
+        ctx.interactive,
+    )
 }
 
-fn run_shell_blocking(root: &Path, command: &str, timeout: Duration) -> Result<String, String> {
+fn run_shell_blocking(
+    root: &Path,
+    command: &str,
+    timeout: Duration,
+    interactive: bool,
+) -> Result<String, String> {
     let mut child = shell_command(root, command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -511,24 +583,35 @@ fn run_shell_blocking(root: &Path, command: &str, timeout: Duration) -> Result<S
     if let Some(stdout) = child.stdout.take() {
         let sink = Arc::clone(&output);
         readers.push(thread::spawn(move || {
-            let _ = std::io::copy(&mut stdout.take(4_000_000), &mut Sink(sink));
+            let _ = std::io::copy(&mut stdout.take(4_000_000), &mut Sink::new(sink));
         }));
     }
     if let Some(stderr) = child.stderr.take() {
         let sink = Arc::clone(&output);
         readers.push(thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr.take(4_000_000), &mut Sink(sink));
+            let _ = std::io::copy(&mut stderr.take(4_000_000), &mut Sink::new(sink));
         }));
     }
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
         match child.try_wait().map_err(|err| err.to_string())? {
             Some(status) => break status,
             None => {
+                let stop = if interactive {
+                    cancel::poll()
+                } else {
+                    cancel::requested()
+                };
+                if stop {
+                    cancelled = true;
+                    kill_tree(&mut child);
+                    break child.wait().map_err(|err| err.to_string())?;
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     break child.wait().map_err(|err| err.to_string())?;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -537,6 +620,9 @@ fn run_shell_blocking(root: &Path, command: &str, timeout: Duration) -> Result<S
     };
     for reader in readers {
         let _ = reader.join();
+    }
+    if cancelled {
+        return Err("cancelled".to_owned());
     }
     let text = output.lock().map(|guard| guard.clone()).unwrap_or_default();
     let mut result = format!(
@@ -550,12 +636,27 @@ fn run_shell_blocking(root: &Path, command: &str, timeout: Duration) -> Result<S
     Ok(result)
 }
 
-struct Sink(Arc<Mutex<String>>);
+struct Sink {
+    output: Arc<Mutex<String>>,
+    decoder: Utf8Stream,
+}
+
+impl Sink {
+    fn new(output: Arc<Mutex<String>>) -> Sink {
+        Sink {
+            output,
+            decoder: Utf8Stream::new(),
+        }
+    }
+}
 
 impl Write for Sink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.push_str(&String::from_utf8_lossy(buf));
+        let text = self.decoder.decode(buf);
+        if !text.is_empty()
+            && let Ok(mut guard) = self.output.lock()
+        {
+            guard.push_str(&text);
         }
         Ok(buf.len())
     }
@@ -851,7 +952,18 @@ mod tests {
             bridge: None,
             todos,
             background,
+            interactive: false,
         }
+    }
+
+    #[test]
+    fn utf8_stream_keeps_a_character_split_across_reads() {
+        let mut decoder = Utf8Stream::new();
+        let bytes = "привет".as_bytes();
+        let split = bytes.iter().position(|&byte| byte >= 0x80).unwrap() + 1;
+        assert_eq!(decoder.decode(&bytes[..split]), "");
+        assert_eq!(decoder.decode(&bytes[split..]), "привет");
+        assert_eq!(decoder.decode(b"\xffok"), "\u{fffd}ok");
     }
 
     #[test]

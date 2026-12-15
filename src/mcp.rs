@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::cancel;
 use crate::config::McpServerConfig;
 use crate::provider::ToolSpec;
 
@@ -17,7 +21,7 @@ pub struct McpManager {
 struct McpServer {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<String>,
     next_id: u64,
 }
 
@@ -98,10 +102,12 @@ impl McpManager {
             .map_err(|err| format!("cannot start mcp server `{}`: {err}", config.name))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
+        let (tx, lines) = mpsc::channel();
+        spawn_stdout_reader(stdout, tx);
         Ok(McpServer {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines,
             next_id: 0,
         })
     }
@@ -160,14 +166,16 @@ impl McpServer {
         writeln!(self.stdin, "{line}").map_err(|err| err.to_string())?;
         self.stdin.flush().map_err(|err| err.to_string())?;
         loop {
-            let mut reply = String::new();
-            let read = self
-                .stdout
-                .read_line(&mut reply)
-                .map_err(|err| err.to_string())?;
-            if read == 0 {
-                return Err("mcp server closed stdout".to_owned());
+            if cancel::poll() {
+                return Err("cancelled".to_owned());
             }
+            let reply = match self.lines.recv_timeout(Duration::from_millis(50)) {
+                Ok(reply) => reply,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("mcp server closed stdout".to_owned());
+                }
+            };
             let Ok(value) = serde_json::from_str::<Value>(reply.trim()) else {
                 continue;
             };
@@ -191,6 +199,24 @@ impl McpServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn spawn_stdout_reader(stdout: ChildStdout, tx: Sender<String>) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -166,8 +166,15 @@ impl LspServer {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
-            match self.incoming.recv_timeout(Duration::from_secs(15)) {
+            if crate::cancel::poll() {
+                return Err("cancelled".to_owned());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("lsp request `{method}` timed out"));
+            }
+            match self.incoming.recv_timeout(Duration::from_millis(100)) {
                 Ok(message) => {
                     if message.get("method").is_some() {
                         self.handle_notification(&message);
@@ -181,9 +188,7 @@ impl LspServer {
                     }
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!("lsp request `{method}` timed out"));
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err("lsp server closed".to_owned());
                 }
@@ -214,6 +219,9 @@ impl LspServer {
         self.updated.remove(uri);
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            if crate::cancel::requested() {
+                return;
+            }
             let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
                 Some(remaining) => remaining,
                 None => return,
