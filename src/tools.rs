@@ -53,7 +53,8 @@ pub struct BackgroundTasks {
 
 struct BgTask {
     child: Child,
-    output: Arc<Mutex<String>>,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
     status: Option<String>,
 }
 
@@ -64,12 +65,13 @@ impl BackgroundTasks {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("cannot start command: {err}"))?;
-        let output = Arc::new(Mutex::new(String::new()));
-        if let Some(stdout) = child.stdout.take() {
-            spawn_reader(stdout, Arc::clone(&output));
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        if let Some(pipe) = child.stdout.take() {
+            spawn_reader(pipe, Arc::clone(&stdout));
         }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_reader(stderr, Arc::clone(&output));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        if let Some(pipe) = child.stderr.take() {
+            spawn_reader(pipe, Arc::clone(&stderr));
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -77,7 +79,8 @@ impl BackgroundTasks {
             id,
             BgTask {
                 child,
-                output,
+                stdout,
+                stderr,
                 status: None,
             },
         );
@@ -98,11 +101,27 @@ impl BackgroundTasks {
                 format!("exited {}", status.code().unwrap_or(-1))
             });
         }
-        let text = task
-            .output
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        let out = decode_output(
+            &task
+                .stdout
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+        );
+        let err = decode_output(
+            &task
+                .stderr
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+        );
+        let text = if err.is_empty() {
+            out
+        } else if out.is_empty() {
+            err
+        } else {
+            format!("{out}{err}")
+        };
         let status = task.status.clone().unwrap_or_else(|| "running".to_owned());
         Ok(format!("status: {status}\n{text}"))
     }
@@ -138,62 +157,40 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-struct Utf8Stream {
-    pending: Vec<u8>,
-}
-
-impl Utf8Stream {
-    fn new() -> Utf8Stream {
-        Utf8Stream {
-            pending: Vec::new(),
-        }
-    }
-
-    fn decode(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let mut out = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(text) => {
-                    out.push_str(text);
-                    self.pending.clear();
-                    break;
-                }
-                Err(err) => {
-                    let valid = err.valid_up_to();
-                    if let Ok(text) = std::str::from_utf8(&self.pending[..valid]) {
-                        out.push_str(text);
-                    }
-                    match err.error_len() {
-                        Some(len) => {
-                            out.push('\u{fffd}');
-                            self.pending.drain(..valid + len);
-                        }
-                        None => {
-                            self.pending.drain(..valid);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
+fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => decode_codepage(bytes, windows::Win32::Globalization::CP_OEMCP),
     }
 }
 
-fn spawn_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<String>>) {
+fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    let len = unsafe { MultiByteToWideChar(codepage, flags, bytes, None) };
+    if len <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; len as usize];
+    let written = unsafe { MultiByteToWideChar(codepage, flags, bytes, Some(&mut wide)) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
+fn spawn_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<Vec<u8>>>) {
     thread::spawn(move || {
         let mut buffer = [0u8; 1024];
-        let mut decoder = Utf8Stream::new();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    let text = decoder.decode(&buffer[..read]);
-                    if !text.is_empty()
-                        && let Ok(mut guard) = output.lock()
-                    {
-                        guard.push_str(&text);
+                    if let Ok(mut guard) = output.lock() {
+                        guard.extend_from_slice(&buffer[..read]);
                     }
                 }
             }
@@ -203,7 +200,9 @@ fn spawn_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<String
 
 fn shell_command(root: &Path, command: &str) -> Command {
     let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg(command).current_dir(root);
+    cmd.arg("/C")
+        .arg(format!("chcp 65001>nul & {command}"))
+        .current_dir(root);
     cmd
 }
 
@@ -578,7 +577,8 @@ fn run_shell_blocking(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("cannot start command: {err}"))?;
-    let output = Arc::new(Mutex::new(String::new()));
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::new(Mutex::new(Vec::new()));
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let sink = Arc::clone(&output);
@@ -587,7 +587,7 @@ fn run_shell_blocking(
         }));
     }
     if let Some(stderr) = child.stderr.take() {
-        let sink = Arc::clone(&output);
+        let sink = Arc::clone(&errors);
         readers.push(thread::spawn(move || {
             let _ = std::io::copy(&mut stderr.take(4_000_000), &mut Sink::new(sink));
         }));
@@ -624,7 +624,15 @@ fn run_shell_blocking(
     if cancelled {
         return Err("cancelled".to_owned());
     }
-    let text = output.lock().map(|guard| guard.clone()).unwrap_or_default();
+    let out = decode_output(&output.lock().map(|guard| guard.clone()).unwrap_or_default());
+    let err = decode_output(&errors.lock().map(|guard| guard.clone()).unwrap_or_default());
+    let text = if err.is_empty() {
+        out
+    } else if out.is_empty() {
+        err
+    } else {
+        format!("{out}{err}")
+    };
     let mut result = format!(
         "exit: {}\n{}",
         status.code().unwrap_or(-1),
@@ -637,26 +645,19 @@ fn run_shell_blocking(
 }
 
 struct Sink {
-    output: Arc<Mutex<String>>,
-    decoder: Utf8Stream,
+    output: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Sink {
-    fn new(output: Arc<Mutex<String>>) -> Sink {
-        Sink {
-            output,
-            decoder: Utf8Stream::new(),
-        }
+    fn new(output: Arc<Mutex<Vec<u8>>>) -> Sink {
+        Sink { output }
     }
 }
 
 impl Write for Sink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let text = self.decoder.decode(buf);
-        if !text.is_empty()
-            && let Ok(mut guard) = self.output.lock()
-        {
-            guard.push_str(&text);
+        if let Ok(mut guard) = self.output.lock() {
+            guard.extend_from_slice(buf);
         }
         Ok(buf.len())
     }
@@ -957,13 +958,25 @@ mod tests {
     }
 
     #[test]
-    fn utf8_stream_keeps_a_character_split_across_reads() {
-        let mut decoder = Utf8Stream::new();
-        let bytes = "привет".as_bytes();
-        let split = bytes.iter().position(|&byte| byte >= 0x80).unwrap() + 1;
-        assert_eq!(decoder.decode(&bytes[..split]), "");
-        assert_eq!(decoder.decode(&bytes[split..]), "привет");
-        assert_eq!(decoder.decode(b"\xffok"), "\u{fffd}ok");
+    fn output_decodes_utf8_and_oem_codepage() {
+        assert_eq!(decode_output("привет".as_bytes()), "привет");
+        assert_eq!(
+            decode_codepage(&[0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2], 866),
+            "Привет"
+        );
+    }
+
+    #[test]
+    fn shell_output_has_no_replacement_characters() {
+        let root = temp_root("codepage");
+        let result =
+            run_shell_blocking(&root, "echo привет", Duration::from_secs(10), false).unwrap();
+        assert!(result.contains("привет"), "{result}");
+        let result =
+            run_shell_blocking(&root, "nonexistent_cmd_xyz", Duration::from_secs(10), false)
+                .unwrap();
+        assert!(!result.contains('\u{fffd}'), "{result}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
