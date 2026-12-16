@@ -1066,7 +1066,7 @@ impl Tui {
                     insert: provider.clone(),
                 })
                 .collect(),
-            "resume" => self
+            "resume" | "fork" => self
                 .sessions
                 .iter()
                 .filter(|(id, preview)| {
@@ -1825,6 +1825,14 @@ mod tests {
         assert_eq!(tui.input, "/resume abc123");
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, InputAction::Submit("/resume abc123".to_owned()));
+
+        type_text(&mut tui, "/fork ab");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items[0].label, "abc123");
+        tui.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tui.input, "/fork abc123");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("/fork abc123".to_owned()));
 
         type_text(&mut tui, "/mod");
         assert!(tui.completion().is_some());

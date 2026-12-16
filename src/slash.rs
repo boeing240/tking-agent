@@ -3,6 +3,7 @@ pub enum SlashCommand {
     Model(Option<String>),
     Clear,
     Resume(Option<String>),
+    Fork(Option<String>),
     Attach,
     Plan,
     Remember(String),
@@ -37,6 +38,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "resume",
         args: "[query]",
         description: "list, search or load a session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "fork",
+        args: "[id]",
+        description: "branch a session into a new one",
         group: "Session",
     },
     CommandInfo {
@@ -93,6 +100,7 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "model" => SlashCommand::Model(argument),
         "clear" => SlashCommand::Clear,
         "resume" => SlashCommand::Resume(argument),
+        "fork" => SlashCommand::Fork(argument),
         "attach" => SlashCommand::Attach,
         "plan" => SlashCommand::Plan,
         "remember" => SlashCommand::Remember(argument.unwrap_or_default()),
@@ -140,6 +148,11 @@ mod tests {
         assert_eq!(
             parse("/resume abc"),
             Some(SlashCommand::Resume(Some("abc".to_owned())))
+        );
+        assert_eq!(parse("/fork"), Some(SlashCommand::Fork(None)));
+        assert_eq!(
+            parse("/fork 123"),
+            Some(SlashCommand::Fork(Some("123".to_owned())))
         );
         assert_eq!(
             parse("/remember hello world"),

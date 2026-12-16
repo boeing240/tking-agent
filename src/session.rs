@@ -41,14 +41,32 @@ impl Session {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis();
-        let id = format!("{now}");
+            .as_millis() as u64;
         fs::create_dir_all(&dir)
             .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        let id = next_free_id(&dir, now).to_string();
         Ok(Session { dir, id })
     }
 
+    pub fn fork(root: &Path, source_id: &str) -> Result<(Session, Vec<Message>), String> {
+        let source = Session::open(root, source_id)?;
+        let messages = source.load()?;
+        let forked = Session::from_messages(root, &messages)?;
+        Ok((forked, messages))
+    }
+
+    pub fn from_messages(root: &Path, messages: &[Message]) -> Result<Session, String> {
+        let forked = Session::new(root)?;
+        if !messages.is_empty() {
+            forked.rewrite(messages)?;
+        }
+        Ok(forked)
+    }
+
     pub fn open(root: &Path, id: &str) -> Result<Session, String> {
+        if !valid_id(id) {
+            return Err(format!("invalid session id `{id}`"));
+        }
         let dir = sessions_dir(root);
         if !dir.join(format!("{id}.jsonl")).exists() {
             return Err(format!("no session `{id}`"));
@@ -60,10 +78,7 @@ impl Session {
     }
 
     pub fn exists(root: &Path, id: &str) -> bool {
-        if id.is_empty() || id.contains(['/', '\\', ':']) || id.contains("..") {
-            return false;
-        }
-        sessions_dir(root).join(format!("{id}.jsonl")).is_file()
+        valid_id(id) && sessions_dir(root).join(format!("{id}.jsonl")).is_file()
     }
 
     pub fn id(&self) -> &str {
@@ -154,6 +169,18 @@ impl Session {
     pub fn latest(root: &Path) -> Option<SessionInfo> {
         Session::list(root).into_iter().next()
     }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\', ':']) && !id.contains("..")
+}
+
+fn next_free_id(dir: &Path, start: u64) -> u64 {
+    let mut id = start;
+    while dir.join(format!("{id}.jsonl")).exists() {
+        id += 1;
+    }
+    id
 }
 
 fn read_sessions(root: &Path) -> Vec<(SessionInfo, Vec<Message>)> {
@@ -353,6 +380,44 @@ mod tests {
 
         assert_eq!(fs::read(&first_path).unwrap(), first_before);
         assert_eq!(fs::read(second.path()).unwrap(), second_before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_copies_messages_and_leaves_the_source_untouched() {
+        let root = temp_root("fork");
+        let source = Session::new(&root).unwrap();
+        source.append(&Message::user("one")).unwrap();
+        source.append(&Message::assistant("two")).unwrap();
+        let before = fs::read(source.path()).unwrap();
+
+        let (forked, messages) = Session::fork(&root, source.id()).unwrap();
+        assert_ne!(forked.id(), source.id());
+        assert_eq!(
+            messages,
+            vec![Message::user("one"), Message::assistant("two")]
+        );
+        assert_eq!(forked.load().unwrap(), messages);
+
+        forked.append(&Message::user("three")).unwrap();
+        assert_eq!(forked.load().unwrap().len(), 3);
+        assert_eq!(source.load().unwrap().len(), 2);
+        assert_eq!(fs::read(source.path()).unwrap(), before);
+        assert!(Session::fork(&root, "missing").is_err());
+        assert!(Session::fork(&root, "../outside").is_err());
+        assert!(Session::open(&root, "../outside").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_ids_skip_existing_files() {
+        let root = temp_root("ids");
+        let dir = sessions_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("100.jsonl"), "").unwrap();
+        fs::write(dir.join("101.jsonl"), "").unwrap();
+        assert_eq!(next_free_id(&dir, 100), 102);
+        assert_eq!(next_free_id(&dir, 99), 99);
         let _ = fs::remove_dir_all(&root);
     }
 

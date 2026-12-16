@@ -224,6 +224,30 @@ impl Agent {
         Ok(())
     }
 
+    pub fn fork_session(&mut self, id: Option<&str>) -> Result<String, String> {
+        let (source, forked, messages) = match id {
+            Some(id) => {
+                let (forked, messages) = Session::fork(&self.root, id)?;
+                (id.to_owned(), forked, messages)
+            }
+            None => {
+                let source = self.session.id().to_owned();
+                let (forked, messages) = if Session::exists(&self.root, &source) {
+                    Session::fork(&self.root, &source)?
+                } else {
+                    (
+                        Session::from_messages(&self.root, &self.messages)?,
+                        self.messages.clone(),
+                    )
+                };
+                (source, forked, messages)
+            }
+        };
+        self.session = forked;
+        self.messages = messages;
+        Ok(source)
+    }
+
     fn resume_session(&mut self, id: &str, tui: &mut Tui) {
         match self.load_session(Some(id)) {
             Ok(()) => tui.print_line(&format!(
@@ -501,6 +525,14 @@ impl Agent {
                     }
                 }
             }
+            SlashCommand::Fork(target) => match self.fork_session(target.as_deref()) {
+                Ok(source) => tui.print_line(&format!(
+                    "forked {source} -> {} ({} messages)",
+                    self.session.id(),
+                    self.messages.len()
+                )),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
             SlashCommand::Attach => {
                 self.attach_context();
                 tui.print_line(&format_context(
@@ -1570,6 +1602,90 @@ mod tests {
         assert!(agent.handle_slash("/resume no-such-query", &mut tui));
         assert_eq!(agent.session.id(), second.id());
         assert_eq!(agent.messages, vec![Message::user("beta session")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_command_branches_current_or_named_session() {
+        let root = std::env::temp_dir().join(format!("tking-agent-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = Session::new(&root).unwrap();
+        source.append(&Message::user("alpha session")).unwrap();
+        source.append(&Message::assistant("alpha reply")).unwrap();
+        let source_before = std::fs::read(source.path()).unwrap();
+        let other = Session::new(&root).unwrap();
+        other.append(&Message::user("other session")).unwrap();
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.default_provider = "local".to_owned();
+        let config_path = root.join("config.json");
+        let provider = provider::create(&config, "local").unwrap();
+        let session = Session::open(&root, source.id()).unwrap();
+        let messages = session.load().unwrap();
+        let mut agent = Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "local".to_owned(),
+            provider,
+            root: root.clone(),
+            session,
+            messages,
+            bridge: None,
+            permissions: PermissionEngine::new(config),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.clone()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        };
+        let mut tui = Tui::new();
+
+        assert!(agent.handle_slash("/fork", &mut tui));
+        let fork_id = agent.session.id().to_owned();
+        assert_ne!(fork_id, source.id());
+        assert_eq!(
+            agent.messages,
+            vec![
+                Message::user("alpha session"),
+                Message::assistant("alpha reply")
+            ]
+        );
+        assert_eq!(std::fs::read(source.path()).unwrap(), source_before);
+        assert_eq!(
+            Session::open(&root, &fork_id).unwrap().load().unwrap(),
+            agent.messages
+        );
+
+        assert!(agent.handle_slash(&format!("/fork {}", other.id()), &mut tui));
+        assert_ne!(agent.session.id(), fork_id);
+        assert_eq!(agent.messages, vec![Message::user("other session")]);
+
+        let current = agent.session.id().to_owned();
+        assert!(agent.handle_slash("/fork missing", &mut tui));
+        assert_eq!(agent.session.id(), current);
+        assert_eq!(agent.messages, vec![Message::user("other session")]);
+        assert!(agent.handle_slash("/fork ../outside", &mut tui));
+        assert_eq!(agent.session.id(), current);
+
+        assert!(agent.handle_slash("/clear", &mut tui));
+        let cleared = agent.session.id().to_owned();
+        assert!(agent.handle_slash("/fork", &mut tui));
+        assert_ne!(agent.session.id(), cleared);
+        assert!(agent.messages.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
