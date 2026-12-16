@@ -184,6 +184,7 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
             format!("{prefix}{}", one_line(get("command"), 80))
         }
         "edit" | "write" | "read" | "lsp_diagnostics" => one_line(get("path"), 80),
+        "webfetch" => one_line(get("url"), 80),
         "glob" => one_line(get("pattern"), 80),
         "grep" => {
             let path = get("path");

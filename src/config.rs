@@ -80,6 +80,8 @@ pub struct Config {
     pub compact_at: Option<f64>,
     #[serde(default = "default_shell_timeout_ms")]
     pub shell_timeout_ms: u64,
+    #[serde(default)]
+    pub allow_local: bool,
 }
 
 fn default_shell_timeout_ms() -> u64 {
@@ -117,6 +119,7 @@ impl Default for Config {
             max_tokens: None,
             compact_at: None,
             shell_timeout_ms: default_shell_timeout_ms(),
+            allow_local: false,
         }
     }
 }
@@ -163,6 +166,11 @@ impl Config {
         if let Some(policy) = self.permissions.get(tool) {
             return *policy;
         }
+        if tool == "webfetch"
+            && let Some(policy) = self.permissions.get("web")
+        {
+            return *policy;
+        }
         if let Some((prefix, _)) = tool.split_once("__")
             && let Some(policy) = self.permissions.get(prefix)
         {
@@ -172,7 +180,7 @@ impl Config {
             "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
             | "task_output" | "lsp_diagnostics" | "ask_user" => Policy::Allow,
             "write" | "edit" | "shell" | "task" | "task_send" | "task_cancel" | "bash_kill"
-            | "mcp" | "lsp" => Policy::Ask,
+            | "mcp" | "lsp" | "webfetch" => Policy::Ask,
             _ => Policy::Ask,
         }
     }
@@ -316,6 +324,8 @@ mod tests {
         assert_eq!(config.policy("task_send"), Policy::Ask);
         assert_eq!(config.policy("task_cancel"), Policy::Ask);
         assert_eq!(config.policy("mcp__x__y"), Policy::Ask);
+        assert_eq!(config.policy("webfetch"), Policy::Ask);
+        assert!(!config.allow_local);
     }
 
     #[test]
@@ -323,8 +333,25 @@ mod tests {
         let mut config = Config::default();
         config.permissions.insert("shell".to_owned(), Policy::Deny);
         config.permissions.insert("mcp".to_owned(), Policy::Allow);
+        config.permissions.insert("web".to_owned(), Policy::Allow);
         assert_eq!(config.policy("shell"), Policy::Deny);
         assert_eq!(config.policy("mcp__srv__tool"), Policy::Allow);
+        assert_eq!(config.policy("webfetch"), Policy::Allow);
+        config
+            .permissions
+            .insert("webfetch".to_owned(), Policy::Deny);
+        assert_eq!(config.policy("webfetch"), Policy::Deny);
+    }
+
+    #[test]
+    fn allow_local_is_opt_in_and_round_trips() {
+        let config: Config = serde_json::from_str(r#"{"allow_local": true}"#).unwrap();
+        assert!(config.allow_local);
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert!(!default.allow_local);
+        let text = serde_json::to_string(&config).unwrap();
+        let parsed: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, config);
     }
 
     #[test]

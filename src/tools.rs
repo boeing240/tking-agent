@@ -15,6 +15,7 @@ use crate::cancel;
 use crate::config::Config;
 use crate::provider::ToolSpec;
 use crate::subagent::BackgroundAgent;
+use crate::web;
 use crate::{memory, skills};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,6 +675,7 @@ fn execute_inner(name: &str, args: &Value, ctx: &mut ToolContext<'_>) -> Result<
         "task_output" => tool_task_output(args, ctx),
         "task_send" => tool_task_send(args, ctx),
         "task_cancel" => tool_task_cancel(args, ctx),
+        "webfetch" => tool_webfetch(args, ctx),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -1008,17 +1010,7 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         .unwrap_or(ctx.config.shell_timeout_ms)
         .clamp(1_000, 600_000);
     let interactive = ctx.interactive;
-    let extra_cancel = ctx.cancel;
-    let cancel_fn = move || {
-        if let Some(cancel) = extra_cancel {
-            return cancel();
-        }
-        if interactive {
-            cancel::poll()
-        } else {
-            cancel::requested()
-        }
-    };
+    let cancel_fn = cancel_check(ctx.cancel, interactive);
     let mut idle = || {};
     let tick: &mut dyn FnMut() = match ctx.tick.as_deref_mut() {
         Some(tick) => tick,
@@ -1281,6 +1273,68 @@ fn tool_task_cancel(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, S
     ctx.background.agent_cancel(id)
 }
 
+fn cancel_check<'a>(
+    extra: Option<&'a dyn Fn() -> bool>,
+    interactive: bool,
+) -> impl Fn() -> bool + 'a {
+    move || {
+        if let Some(check) = extra {
+            return check();
+        }
+        if interactive {
+            cancel::poll()
+        } else {
+            cancel::requested()
+        }
+    }
+}
+
+fn tool_webfetch(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let url = arg_str(args, "url")?;
+    let format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown");
+    if !matches!(format, "markdown" | "text") {
+        return Err(format!(
+            "unknown format `{format}`: use `markdown` or `text`"
+        ));
+    }
+    let cancel_fn = cancel_check(ctx.cancel, ctx.interactive);
+    let fetched = web::fetch(&url, ctx.config.allow_local, web::MAX_BYTES, &cancel_fn)?;
+    let body = String::from_utf8_lossy(&fetched.body).into_owned();
+    if fetched.status >= 400 {
+        return Err(format!(
+            "HTTP {}: {}",
+            fetched.status,
+            body.trim().chars().take(400).collect::<String>()
+        ));
+    }
+    let content_type = fetched.content_type.to_ascii_lowercase();
+    let is_html = content_type.contains("text/html")
+        || content_type.contains("application/xhtml")
+        || (content_type.is_empty() && body.trim_start().starts_with('<'));
+    let mut out = if is_html {
+        if format == "text" {
+            web::html_to_text(&body)
+        } else {
+            web::html_to_markdown(&body)
+        }
+    } else {
+        body
+    };
+    if fetched.truncated {
+        out.push_str(&format!(
+            "\n… (response truncated at {} bytes)",
+            web::MAX_BYTES
+        ));
+    }
+    if out.trim().is_empty() {
+        out = "(empty response)".to_owned();
+    }
+    Ok(web::truncate_output(&out, web::MAX_OUTPUT_CHARS))
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -1520,6 +1574,18 @@ pub fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {"path": {"type": "string"}},
                 "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "webfetch".to_owned(),
+            description: "Fetch an http or https URL and return its content; HTML is converted to markdown-lite (default) or plain text (`format`: markdown | text). Local addresses are refused unless allow_local is enabled in config.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "format": {"type": "string", "enum": ["markdown", "text"]}
+                },
+                "required": ["url"]
             }),
         },
     ]
@@ -1982,6 +2048,109 @@ mod tests {
         assert!(events[0].tail.contains("bg-done"), "{}", events[0].tail);
         assert!(background.drain_finished().is_empty());
         assert_eq!(background.running_count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn serve_once(status: &'static str, content_type: &'static str, body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 2048];
+                let mut request = Vec::new();
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn webfetch_converts_html_and_guards_local_urls_and_errors() {
+        let root = temp_root("webfetch");
+        let mut config = Config::default();
+        let mut todos = Vec::new();
+        let mut background = BackgroundTasks::default();
+        let mut shell = PersistentShell::new(root.clone());
+        {
+            let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
+            let bad_scheme = execute("webfetch", &json!({"url": "file:///C:/x"}), &mut ctx);
+            assert!(bad_scheme.is_error);
+            assert!(
+                bad_scheme.content.contains("http"),
+                "{}",
+                bad_scheme.content
+            );
+            let blocked = execute("webfetch", &json!({"url": "http://127.0.0.1:1/"}), &mut ctx);
+            assert!(blocked.is_error);
+            assert!(blocked.content.contains("local"), "{}", blocked.content);
+            let bad_format = execute(
+                "webfetch",
+                &json!({"url": "http://127.0.0.1:1/", "format": "pdf"}),
+                &mut ctx,
+            );
+            assert!(bad_format.is_error);
+            assert!(
+                bad_format.content.contains("format"),
+                "{}",
+                bad_format.content
+            );
+        }
+        config.allow_local = true;
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
+        let port = serve_once(
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<h1>Hello &amp; bye</h1><p>Body <b>text</b></p><script>x()</script>",
+        );
+        let md = execute(
+            "webfetch",
+            &json!({"url": format!("http://127.0.0.1:{port}/")}),
+            &mut ctx,
+        );
+        assert!(!md.is_error, "{}", md.content);
+        assert!(md.content.contains("# Hello & bye"), "{}", md.content);
+        assert!(md.content.contains("**text**"), "{}", md.content);
+        assert!(!md.content.contains("<script"), "{}", md.content);
+        let port = serve_once("200 OK", "text/html", "<h1>Hello</h1><p>Body</p>");
+        let text = execute(
+            "webfetch",
+            &json!({"url": format!("http://127.0.0.1:{port}/"), "format": "text"}),
+            &mut ctx,
+        );
+        assert!(!text.is_error, "{}", text.content);
+        assert!(text.content.contains("Hello"), "{}", text.content);
+        assert!(!text.content.contains('<'), "{}", text.content);
+        let port = serve_once("404 Not Found", "text/plain", "missing page");
+        let missing = execute(
+            "webfetch",
+            &json!({"url": format!("http://127.0.0.1:{port}/")}),
+            &mut ctx,
+        );
+        assert!(missing.is_error);
+        assert!(missing.content.contains("HTTP 404"), "{}", missing.content);
+        assert!(
+            missing.content.contains("missing page"),
+            "{}",
+            missing.content
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

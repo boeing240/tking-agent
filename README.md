@@ -53,19 +53,21 @@ agent --version
   "cost": { "gpt-4o-mini": { "input": 0.15, "output": 0.6 } },
   "max_tokens": 1024,
   "compact_at": 0.75,
-  "shell_timeout_ms": 30000
+  "shell_timeout_ms": 30000,
+  "allow_local": false
 }
 ```
 
 - `providers[].context_window` — token window used for compaction (default `32000`).
 - `compact_at` — fraction of the window that triggers model compaction (default `0.75`). Older messages are summarized by the model into a `Summary of earlier conversation: ...` system entry; a failed summarization falls back to local truncation.
 - `shell_timeout_ms` — timeout for one persistent shell command (default `30000`).
+- `allow_local` — allow `webfetch` to reach localhost and private network addresses (default `false`).
 
 The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
 
 API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key. `TKING_AGENT_DEBUG=<path>` appends startup diagnostics to a file.
 
-Permission policies: `allow`, `ask` (default for mutating tools: an inline chooser with `Allow once` / `Allow for session` / `Deny`, or the tking `dialog.choose` dialog when the bridge provides it), `deny`. Read-only tools default to `allow`.
+Permission policies: `allow`, `ask` (default for mutating tools: an inline chooser with `Allow once` / `Allow for session` / `Deny`, or the tking `dialog.choose` dialog when the bridge provides it), `deny`. Read-only tools default to `allow`; `webfetch` is read-only in plan mode but uses the `web` permission key (default `ask`; `"webfetch"` in `permissions` overrides it for that tool only).
 
 ## Context and memory
 
@@ -85,13 +87,15 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## Tools
 
-`read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel or background subagents), `task_output`, `task_send`, `task_cancel`, `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
+`read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel or background subagents), `task_output`, `task_send`, `task_cancel`, `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, `webfetch`, plus `mcp__<server>__<tool>` for configured MCP servers.
 
 `task { prompt, description?, provider?, max_steps?, background?, isolate?, merge? }` runs subagents in parallel with their own context; `provider` selects a configured provider (default: the current one), `max_steps` limits tool steps (default 8, max 32), and `background: true` returns a task id instead of waiting. `isolate: true` runs the subagent in a temporary git worktree under `%LOCALAPPDATA%\tking-agent\worktrees\<id>` on branch `tking-agent/<id>` (requires a git repository; the subagent works from the repository root even if the agent started in a subdirectory): on success the changes are committed to that branch, the worktree is removed, and the result includes `git diff --stat` and the branch name for a manual `git merge`; on error or cancel the worktree and the branch are removed. `merge: true` (requires `isolate: true`) also merges that branch into the main working tree after a successful run, but only if the main tree was clean at start and is still clean with the same `HEAD`; on conflict or error the merge is aborted, the branch is kept and the result reports it with `git diff --stat`; after a successful merge the branch is deleted. A background isolated subagent re-attaches its branch on `task_send` and keeps the branch once a turn succeeded; with `merge: true` a successful merge deletes the branch and the next `task_send` starts a fresh worktree from the new `HEAD`. Background subagents report completion back into the turn and accept follow-ups: `task_output { task_id }` shows status (`running`/`done`/`failed: ...`/`cancelled`) and output tail, `task_send { task_id, message }` continues a finished, failed or running subagent, `task_cancel { task_id }` stops it. A finished subagent stays parked for follow-ups until `task_cancel` or shutdown.
 
 `ask_user { question, options?, allow_free_text? }` asks the user: with `options` it opens a chooser (plus `Other…` when free text is allowed), without options it reads a line of text.
 
 `todo` takes `phases: [{ name, items }]` or the older `items` array to replace the list, or `updates: [{ text, status }]` to change statuses in place without rewriting the list. Items are `{ text, status }` with `status` one of `pending`, `in_progress`, `done`; legacy `done: true` is read as done. `/todos` groups items by phase.
+
+`webfetch { url, format? }` fetches an `http`/`https` URL with WinHTTP (manual redirects, max 5 hops, every hop re-checked; 1 MB response cap; output capped at 16 000 characters including the truncation marker) and returns the content; HTML is converted to markdown-lite (`format: "markdown"`, default: headings, links, lists, code blocks, emphasis) or plain text (`format: "text"`). Other schemes, local/private addresses and hostnames resolving to them are refused unless `allow_local: true` is set in the config. The `web` permission controls it (default `ask`).
 
 ## Slash commands
 

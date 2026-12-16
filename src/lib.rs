@@ -15,6 +15,7 @@ pub mod subagent;
 pub mod tools;
 pub mod tui;
 pub mod usage;
+pub mod web;
 pub mod worktree;
 
 use std::collections::{HashMap, HashSet};
@@ -1517,6 +1518,7 @@ pub fn is_read_only(name: &str) -> bool {
             | "bash_output"
             | "task_output"
             | "ask_user"
+            | "webfetch"
     )
 }
 
@@ -2295,6 +2297,7 @@ mod tests {
         assert!(is_read_only("read"));
         assert!(is_read_only("glob"));
         assert!(is_read_only("ask_user"));
+        assert!(is_read_only("webfetch"));
         assert!(!is_read_only("write"));
         assert!(!is_read_only("shell"));
         assert!(!is_read_only("mcp__x__y"));
