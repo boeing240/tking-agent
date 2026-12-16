@@ -741,6 +741,8 @@ impl Agent {
                         let started = Instant::now();
                         let outcome = self.execute_call(call, tui);
                         outcomes[index] = Some((outcome, started.elapsed()));
+                        self.update_status(tui);
+                        tui.refresh_footer();
                     }
                 }
                 Err(reason) => {
@@ -951,7 +953,9 @@ impl Agent {
     }
 
     fn drain_background_events(&mut self, tui: &mut Tui) -> Result<(), String> {
+        let mut drained = false;
         for event in self.background.drain_finished() {
+            drained = true;
             let content = format!(
                 "[background task {} finished: {}]\n{}",
                 event.id, event.status, event.tail
@@ -960,6 +964,10 @@ impl Agent {
             let message = Message::user(content);
             self.session.append(&message)?;
             self.messages.push(message);
+        }
+        if drained {
+            self.update_status(tui);
+            tui.refresh_footer();
         }
         Ok(())
     }
@@ -1383,6 +1391,78 @@ mod tests {
             arguments: "{\"path\":\"src/lib.rs\"}".to_owned(),
         });
         assert!(estimate_message(&message) > plain);
+    }
+
+    #[test]
+    fn background_task_start_and_finish_refresh_the_status() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-bg-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.default_provider = "local".to_owned();
+        config.permissions.insert("shell".to_owned(), Policy::Allow);
+        let config_path = root.join("config.json");
+        let provider = provider::create(&config, "local").unwrap();
+        let session = Session::new(&root).unwrap();
+        let mut agent = Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "local".to_owned(),
+            provider,
+            root: root.clone(),
+            session,
+            messages: Vec::new(),
+            bridge: None,
+            permissions: PermissionEngine::new(config),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.clone()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        };
+        let mut tui = Tui::new();
+        agent.update_status(&mut tui);
+        assert!(!tui.status_right.iter().any(|part| part == "bg 1"));
+
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "shell".to_owned(),
+            arguments: json!({"command": "echo bg-status", "background": true}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[call], &mut tui);
+        assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        assert!(
+            tui.status_right.iter().any(|part| part == "bg 1"),
+            "{:?}",
+            tui.status_right
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tui.status_right.iter().any(|part| part == "bg 1") {
+            agent.drain_background_events(&mut tui).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "background task did not finish: {:?}",
+                tui.status_right
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

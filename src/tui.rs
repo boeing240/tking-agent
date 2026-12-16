@@ -188,6 +188,11 @@ fn truncate_cells(text: &str, width: usize) -> (String, usize) {
     (plain, used)
 }
 
+fn is_bg_badge(part: &str) -> bool {
+    part.strip_prefix("bg ")
+        .is_some_and(|count| !count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()))
+}
+
 fn load_history(path: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -389,8 +394,24 @@ impl Tui {
                 text.push_str(&paint(&plain, self.theme.accent));
                 text.push_str(&paint(" · ", self.theme.dim));
                 used += phase_width + 3;
+                // Keep the `bg N` badge before the long status so the phase
+                // line does not push it off a narrow footer.
+                let mut right_parts = self.status_right.clone();
+                let mut badge = None;
+                if let Some(index) = right_parts.iter().rposition(|part| is_bg_badge(part)) {
+                    let badge_width: usize = right_parts[index].chars().map(char_width).sum();
+                    if used + badge_width + 3 <= width {
+                        badge = Some((right_parts.remove(index), badge_width));
+                    }
+                }
+                if let Some((badge, badge_width)) = badge {
+                    text.push_str(&paint(&badge, self.theme.dim));
+                    text.push_str(&paint(" · ", self.theme.dim));
+                    used += badge_width + 3;
+                }
                 let remaining = width - used;
-                let (status_line, status_width) = self.status_line_with_width(remaining);
+                let (status_line, status_width) =
+                    self.status_line_with_right(remaining, &right_parts);
                 text.push_str(&status_line);
                 used += status_width;
             } else {
@@ -624,6 +645,10 @@ impl Tui {
     }
 
     fn status_line_with_width(&self, width: usize) -> (String, usize) {
+        self.status_line_with_right(width, &self.status_right)
+    }
+
+    fn status_line_with_right(&self, width: usize, right_parts: &[String]) -> (String, usize) {
         let left = self.status.as_str();
         let left_width: usize = left.chars().map(char_width).sum();
         if left_width >= width {
@@ -631,12 +656,12 @@ impl Tui {
             return (paint(&plain, self.theme.dim), used);
         }
         let left_styled = self.styled_status_left(left);
-        if self.status_right.is_empty() {
+        if right_parts.is_empty() {
             return (left_styled, left_width);
         }
         let mut chosen: Option<(String, usize)> = None;
-        for drop in 0..self.status_right.len() {
-            let candidate = self.status_right[drop..].join(" · ");
+        for drop in 0..right_parts.len() {
+            let candidate = right_parts[drop..].join(" · ");
             let candidate_width: usize = candidate.chars().map(char_width).sum();
             if left_width + 1 + candidate_width <= width {
                 chosen = Some((candidate, candidate_width));
@@ -1586,6 +1611,34 @@ mod tests {
             let _ = tui.footer_line(width);
             let _ = tui.status_line_with_width(width);
         }
+    }
+
+    #[test]
+    fn footer_keeps_background_badge_before_the_status_during_a_phase() {
+        let mut tui = Tui::new();
+        tui.status = "agent 0.3.2 · fixture2/fixture-model-2 · exec".to_owned();
+        tui.status_right = vec![
+            "tokens 10/20".to_owned(),
+            "$0.0010".to_owned(),
+            "pane 2".to_owned(),
+            "tking".to_owned(),
+            "todo 1/3".to_owned(),
+            "bg 1".to_owned(),
+        ];
+        tui.set_phase("thinking");
+        let line = tui.footer_line(70);
+        let badge = line.find("bg 1").unwrap_or_else(|| panic!("{line}"));
+        let status = line.find("agent 0.3.2").unwrap_or_else(|| panic!("{line}"));
+        assert!(line.contains("thinking…"), "{line}");
+        assert!(badge < status, "{line}");
+        assert_eq!(line.matches("bg 1").count(), 1, "{line}");
+        tui.clear_phase();
+        let idle = tui.footer_line(140);
+        assert!(idle.contains("bg 1"), "{idle}");
+        assert!(
+            idle.find("bg 1").unwrap() > idle.find("agent 0.3.2").unwrap(),
+            "{idle}"
+        );
     }
 
     #[test]
