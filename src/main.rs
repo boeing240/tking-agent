@@ -128,7 +128,8 @@ fn run() -> Result<(), String> {
     while !exit {
         tui.tick();
         let changed = agent.process_bridge_events(&mut tui);
-        if changed {
+        let background = agent.drain_background_events(&mut tui).unwrap_or(false);
+        if changed || background {
             agent.update_status(&mut tui);
             tui.draw_live();
         }

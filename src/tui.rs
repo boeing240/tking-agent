@@ -228,8 +228,10 @@ fn truncate_cells(text: &str, width: usize) -> (String, usize) {
 }
 
 fn is_bg_badge(part: &str) -> bool {
-    part.strip_prefix("bg ")
-        .is_some_and(|count| !count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()))
+    let count = part
+        .strip_prefix("bg ")
+        .or_else(|| part.strip_prefix("agents "));
+    count.is_some_and(|count| !count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 fn load_history(path: &Path) -> Vec<String> {
@@ -435,20 +437,28 @@ impl Tui {
                 text.push_str(&paint(&plain, self.theme.accent));
                 text.push_str(&paint(" · ", self.theme.dim));
                 used += phase_width + 3;
-                // Keep the `bg N` badge before the long status so the phase
-                // line does not push it off a narrow footer.
+                // Keep the `bg N` and `agents N` badges before the long
+                // status so the phase line does not push them off a narrow
+                // footer.
                 let mut right_parts = self.status_right.clone();
-                let mut badge = None;
-                if let Some(index) = right_parts.iter().rposition(|part| is_bg_badge(part)) {
-                    let badge_width: usize = right_parts[index].chars().map(char_width).sum();
-                    if used + badge_width + 3 <= width {
-                        badge = Some((right_parts.remove(index), badge_width));
+                let mut badges: Vec<String> = Vec::new();
+                let mut index = right_parts.len();
+                while index > 0 {
+                    index -= 1;
+                    if !is_bg_badge(&right_parts[index]) {
+                        continue;
                     }
-                }
-                if let Some((badge, badge_width)) = badge {
-                    text.push_str(&paint(&badge, self.theme.dim));
-                    text.push_str(&paint(" · ", self.theme.dim));
+                    let badge_width: usize = right_parts[index].chars().map(char_width).sum();
+                    if used + badge_width + 3 > width {
+                        break;
+                    }
+                    let badge = right_parts.remove(index);
                     used += badge_width + 3;
+                    badges.insert(0, badge);
+                }
+                for badge in &badges {
+                    text.push_str(&paint(badge, self.theme.dim));
+                    text.push_str(&paint(" · ", self.theme.dim));
                 }
                 let remaining = width - used;
                 let (status_line, status_width) =
@@ -1695,17 +1705,23 @@ mod tests {
             "tking".to_owned(),
             "todo 1/3".to_owned(),
             "bg 1".to_owned(),
+            "agents 2".to_owned(),
         ];
         tui.set_phase("thinking");
         let line = tui.footer_line(70);
         let badge = line.find("bg 1").unwrap_or_else(|| panic!("{line}"));
+        let agents = line.find("agents 2").unwrap_or_else(|| panic!("{line}"));
         let status = line.find("agent 0.3.2").unwrap_or_else(|| panic!("{line}"));
         assert!(line.contains("thinking…"), "{line}");
         assert!(badge < status, "{line}");
+        assert!(agents < status, "{line}");
+        assert!(badge < agents, "{line}");
         assert_eq!(line.matches("bg 1").count(), 1, "{line}");
+        assert_eq!(line.matches("agents 2").count(), 1, "{line}");
         tui.clear_phase();
         let idle = tui.footer_line(140);
         assert!(idle.contains("bg 1"), "{idle}");
+        assert!(idle.contains("agents 2"), "{idle}");
         assert!(
             idle.find("bg 1").unwrap() > idle.find("agent 0.3.2").unwrap(),
             "{idle}"

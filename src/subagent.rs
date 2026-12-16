@@ -1,6 +1,7 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -8,11 +9,44 @@ use serde_json::Value;
 
 use crate::cancel;
 use crate::config::{Config, Policy};
-use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall};
+use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::tools::{self, BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
 
 pub const DEFAULT_STEPS: usize = 8;
 pub const MAX_STEPS: usize = 32;
+const OUTPUT_LIMIT: usize = 32_000;
+
+struct WorkerState {
+    messages: Vec<Message>,
+    specs: Vec<ToolSpec>,
+    todos: Vec<TodoItem>,
+    background: BackgroundTasks,
+    shell: PersistentShell,
+}
+
+impl WorkerState {
+    fn new(root: &Path) -> WorkerState {
+        let mut specs = tools::specs();
+        specs.retain(|spec| !agent_only_tool(&spec.name));
+        WorkerState {
+            messages: vec![Message::system(format!(
+                "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
+                root.display()
+            ))],
+            specs,
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.to_path_buf()),
+        }
+    }
+}
+
+fn agent_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "task" | "task_output" | "task_send" | "task_cancel" | "lsp_diagnostics"
+    )
+}
 
 pub fn run(
     prompt: &str,
@@ -21,59 +55,97 @@ pub fn run(
     root: &Path,
     max_steps: usize,
 ) -> Result<String, String> {
+    let mut state = WorkerState::new(root);
+    state.messages.push(Message::user(prompt));
+    run_loop(
+        &mut state,
+        provider,
+        config,
+        root,
+        max_steps,
+        &cancel::requested,
+        None,
+    )
+}
+
+fn run_loop(
+    state: &mut WorkerState,
+    provider: &Arc<dyn Provider>,
+    config: &Config,
+    root: &Path,
+    max_steps: usize,
+    cancelled: &dyn Fn() -> bool,
+    progress: Option<&dyn Fn(&str)>,
+) -> Result<String, String> {
     let max_steps = max_steps.clamp(1, MAX_STEPS);
-    let mut messages = vec![
-        Message::system(format!(
-            "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
-            root.display()
-        )),
-        Message::user(prompt),
-    ];
-    let mut specs = tools::specs();
-    specs.retain(|spec| spec.name != "task" && spec.name != "lsp_diagnostics");
-    let mut todos = Vec::new();
-    let mut background = BackgroundTasks::default();
-    let mut shell = PersistentShell::new(root.to_path_buf());
     let mut last_text = String::new();
     for _ in 0..max_steps {
-        if cancel::requested() {
+        if cancelled() {
             return Err("cancelled".to_owned());
         }
         let request = Request {
             model: provider.model().to_owned(),
-            messages: messages.clone(),
-            tools: specs.clone(),
+            messages: state.messages.clone(),
+            tools: state.specs.clone(),
             max_tokens: config.max_tokens,
         };
         let mut text = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
-        for event in stream_step(provider, &request)? {
+        for event in stream_step(provider, &request, cancelled)? {
             match event {
-                StreamEvent::Text(chunk) => text.push_str(&chunk),
+                StreamEvent::Text(chunk) => {
+                    if let Some(progress) = progress {
+                        progress(&chunk);
+                    }
+                    text.push_str(&chunk);
+                }
                 StreamEvent::ToolCall(call) => calls.push(call),
                 StreamEvent::Usage { .. } | StreamEvent::Done => {}
             }
         }
-        if cancel::requested() {
+        if cancelled() {
             return Err("cancelled".to_owned());
+        }
+        if let Some(progress) = progress
+            && !text.is_empty()
+            && !text.ends_with('\n')
+        {
+            progress("\n");
         }
         let mut assistant = Message::assistant(text.clone());
         assistant.tool_calls = calls.clone();
-        messages.push(assistant);
+        state.messages.push(assistant);
         if calls.is_empty() {
             return Ok(text);
         }
         last_text = text;
         for call in calls {
-            if cancel::requested() {
+            if cancelled() {
                 return Err("cancelled".to_owned());
             }
-            let outcome = run_call(&call, config, root, &mut todos, &mut background, &mut shell);
+            if let Some(progress) = progress {
+                let (label, detail) = crate::render::tool_call_line(&call.name, &call.arguments);
+                let line = if detail.is_empty() {
+                    format!("● {label}\n")
+                } else {
+                    format!("● {label} · {detail}\n")
+                };
+                progress(&line);
+            }
+            let outcome = run_call(
+                &call,
+                config,
+                root,
+                &mut state.todos,
+                &mut state.background,
+                &mut state.shell,
+                cancelled,
+            );
             let mut content = outcome.content;
             if content.chars().count() > 8000 {
                 content = content.chars().take(8000).collect();
             }
-            messages.push(Message::tool(call.id.clone(), content));
+            state.messages.push(Message::tool(call.id.clone(), content));
         }
     }
     Ok(if last_text.is_empty() {
@@ -86,6 +158,7 @@ pub fn run(
 fn stream_step(
     provider: &Arc<dyn Provider>,
     request: &Request,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<StreamEvent>, String> {
     let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
     let provider = Arc::clone(provider);
@@ -100,7 +173,7 @@ fn stream_step(
     });
     let mut events = Vec::new();
     loop {
-        if cancel::requested() {
+        if cancelled() {
             return Err("cancelled".to_owned());
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -120,8 +193,9 @@ fn run_call(
     todos: &mut Vec<TodoItem>,
     background: &mut BackgroundTasks,
     shell: &mut PersistentShell,
+    cancelled: &dyn Fn() -> bool,
 ) -> ToolOutcome {
-    if cancel::requested() {
+    if cancelled() {
         return ToolOutcome::err("cancelled");
     }
     match config.policy(&call.name) {
@@ -131,10 +205,7 @@ fn run_call(
             call.name
         )),
         Policy::Allow => {
-            if call.name.starts_with("mcp__")
-                || call.name == "lsp_diagnostics"
-                || call.name == "task"
-            {
+            if call.name.starts_with("mcp__") || agent_only_tool(&call.name) {
                 return ToolOutcome::err(format!("`{}` is not available in a subagent", call.name));
             }
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
@@ -145,11 +216,212 @@ fn run_call(
                 todos,
                 background,
                 shell,
+                cancel: Some(cancelled),
                 tick: None,
                 interactive: false,
             };
             tools::execute(&call.name, &args, &mut ctx)
         }
+    }
+}
+
+enum AgentInput {
+    Message(String),
+    Cancel,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum AgentStatus {
+    Running,
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+impl AgentStatus {
+    fn label(&self) -> String {
+        match self {
+            AgentStatus::Running => "running".to_owned(),
+            AgentStatus::Done => "done".to_owned(),
+            AgentStatus::Cancelled => "cancelled".to_owned(),
+            AgentStatus::Failed(err) => format!("failed: {err}"),
+        }
+    }
+}
+
+struct AgentShared {
+    status: AgentStatus,
+    output: String,
+    chars: usize,
+    event: Option<String>,
+}
+
+pub struct BackgroundAgent {
+    shared: Arc<Mutex<AgentShared>>,
+    input: mpsc::Sender<AgentInput>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl BackgroundAgent {
+    pub fn status(&self) -> String {
+        let guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        guard.status.label()
+    }
+
+    pub fn tail(&self, limit: usize) -> String {
+        let guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        tools::tail_chars(&guard.output, limit)
+    }
+
+    pub fn send(&self, message: &str) -> Result<(), String> {
+        let mut guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.status == AgentStatus::Cancelled {
+            return Err("subagent is cancelled".to_owned());
+        }
+        if self
+            .input
+            .send(AgentInput::Message(message.to_owned()))
+            .is_err()
+        {
+            return Err("subagent is not running".to_owned());
+        }
+        guard.status = AgentStatus::Running;
+        Ok(())
+    }
+
+    pub fn cancel(&self) -> Result<(), String> {
+        let mut guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.status == AgentStatus::Cancelled {
+            return Err("subagent is already cancelled".to_owned());
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        guard.status = AgentStatus::Cancelled;
+        drop(guard);
+        let _ = self.input.send(AgentInput::Cancel);
+        Ok(())
+    }
+
+    pub fn is_running(&self) -> bool {
+        let guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        guard.status == AgentStatus::Running
+    }
+
+    pub fn take_event(&self) -> Option<String> {
+        let mut guard = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        guard.event.take()
+    }
+}
+
+pub fn spawn_background(
+    prompt: String,
+    provider: Arc<dyn Provider>,
+    config: Config,
+    root: PathBuf,
+    max_steps: usize,
+) -> BackgroundAgent {
+    let shared = Arc::new(Mutex::new(AgentShared {
+        status: AgentStatus::Running,
+        output: String::new(),
+        chars: 0,
+        event: None,
+    }));
+    let (input, receiver) = mpsc::channel::<AgentInput>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_shared = Arc::clone(&shared);
+    let worker_cancel = Arc::clone(&cancel);
+    thread::spawn(move || {
+        let mut state = WorkerState::new(&root);
+        let mut next_prompt = Some(prompt);
+        loop {
+            let user_text = match next_prompt.take() {
+                Some(text) => text,
+                None => match receiver.recv() {
+                    Ok(AgentInput::Message(text)) => {
+                        let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
+                        if guard.status != AgentStatus::Cancelled {
+                            guard.status = AgentStatus::Running;
+                        }
+                        drop(guard);
+                        text
+                    }
+                    Ok(AgentInput::Cancel) | Err(_) => {
+                        mark_cancelled(&worker_shared);
+                        break;
+                    }
+                },
+            };
+            if worker_cancel.load(Ordering::SeqCst) {
+                mark_cancelled(&worker_shared);
+                break;
+            }
+            state.messages.push(Message::user(user_text));
+            let progress = {
+                let shared = Arc::clone(&worker_shared);
+                move |chunk: &str| append_output(&shared, chunk)
+            };
+            let cancelled = || worker_cancel.load(Ordering::SeqCst);
+            let result = run_loop(
+                &mut state,
+                &provider,
+                &config,
+                &root,
+                max_steps,
+                &cancelled,
+                Some(&progress),
+            );
+            if worker_cancel.load(Ordering::SeqCst) {
+                mark_cancelled(&worker_shared);
+                break;
+            }
+            match result {
+                Ok(_) => {
+                    let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
+                    if guard.status == AgentStatus::Cancelled {
+                        drop(guard);
+                        break;
+                    }
+                    guard.status = AgentStatus::Done;
+                    guard.event = Some("done".to_owned());
+                }
+                Err(err) if err == "cancelled" => {
+                    mark_cancelled(&worker_shared);
+                    break;
+                }
+                Err(err) => {
+                    append_output(&worker_shared, &format!("error: {err}\n"));
+                    let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
+                    if guard.status == AgentStatus::Cancelled {
+                        drop(guard);
+                        break;
+                    }
+                    let label = format!("failed: {err}");
+                    guard.status = AgentStatus::Failed(err);
+                    guard.event = Some(label);
+                }
+            }
+        }
+    });
+    BackgroundAgent {
+        shared,
+        input,
+        cancel,
+    }
+}
+
+fn mark_cancelled(shared: &Arc<Mutex<AgentShared>>) {
+    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    guard.status = AgentStatus::Cancelled;
+}
+
+fn append_output(shared: &Arc<Mutex<AgentShared>>, chunk: &str) {
+    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    guard.output.push_str(chunk);
+    guard.chars += chunk.chars().count();
+    if guard.chars > OUTPUT_LIMIT {
+        let keep = OUTPUT_LIMIT - OUTPUT_LIMIT / 8;
+        let drop = guard.chars - keep;
+        guard.output = guard.output.chars().skip(drop).collect();
+        guard.chars = keep;
     }
 }
 
@@ -243,7 +515,12 @@ mod tests {
             .unwrap();
         assert!(tool_message.content.contains("hello subagent"));
         let specs: &Vec<ToolSpec> = &requests[0].tools;
-        assert!(specs.iter().all(|spec| spec.name != "task"));
+        assert!(specs.iter().all(|spec| {
+            spec.name != "task"
+                && spec.name != "task_output"
+                && spec.name != "task_send"
+                && spec.name != "task_cancel"
+        }));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -324,6 +601,252 @@ mod tests {
         let answer = run("keep reading", &provider, &config, &root, 100).unwrap();
         assert_eq!(answer, "subagent stopped after 32 steps");
         assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wait_event(background: &mut BackgroundTasks, timeout: Duration) -> Option<tools::BgEvent> {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let mut events = background.drain_finished();
+            if !events.is_empty() {
+                return Some(events.remove(0));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn background_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-subagent-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn background_subagent_reports_output_and_finished_event() {
+        let root = background_root("bg");
+        let (provider, _handle) = scripted(vec![vec![
+            StreamEvent::Text("bg answer".to_owned()),
+            StreamEvent::Done,
+        ]]);
+        let agent = spawn_background(
+            "say hi".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        assert_eq!(id, 1);
+        let event = wait_event(&mut background, Duration::from_secs(5)).expect("finished event");
+        assert!(event.agent);
+        assert_eq!(event.id, id);
+        assert_eq!(event.status, "done");
+        assert!(event.tail.contains("bg answer"), "{}", event.tail);
+        let output = background.agent_output(id).unwrap();
+        assert!(output.contains("status: done"), "{output}");
+        assert!(output.contains("bg answer"), "{output}");
+        assert_eq!(background.agents_running(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_subagent_accepts_follow_up_message() {
+        let root = background_root("send");
+        let (provider, handle) = scripted(vec![
+            vec![StreamEvent::Text("first".to_owned()), StreamEvent::Done],
+            vec![StreamEvent::Text("second".to_owned()), StreamEvent::Done],
+        ]);
+        let agent = spawn_background(
+            "start".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let first = wait_event(&mut background, Duration::from_secs(5)).expect("first event");
+        assert!(first.tail.contains("first"), "{}", first.tail);
+        assert_eq!(
+            background.agent_send(id, "follow up").unwrap(),
+            format!("sent message to subagent {id}")
+        );
+        let second = wait_event(&mut background, Duration::from_secs(5)).expect("second event");
+        assert!(second.tail.contains("second"), "{}", second.tail);
+        let requests = handle.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.content == "follow up"),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "assistant" && message.content == "first"),
+            "{messages:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct SlowProvider {
+        started: Arc<AtomicBool>,
+    }
+
+    impl Provider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn model(&self) -> &str {
+            "slow-model"
+        }
+
+        fn stream(
+            &self,
+            _request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            self.started.store(true, Ordering::SeqCst);
+            for _ in 0..200 {
+                on_event(StreamEvent::Text("working ".to_owned()));
+                thread::sleep(Duration::from_millis(20));
+            }
+            on_event(StreamEvent::Done);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn background_subagent_can_be_cancelled() {
+        let root = background_root("cancel");
+        let started = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn Provider> = Arc::new(SlowProvider {
+            started: Arc::clone(&started),
+        });
+        let agent = spawn_background(
+            "long job".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slow provider never started"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(background.agents_running(), 1);
+        assert_eq!(
+            background.agent_cancel(id).unwrap(),
+            format!("cancelled subagent {id}")
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while background.agents_running() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "subagent did not stop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            background
+                .agent_output(id)
+                .unwrap()
+                .starts_with("status: cancelled"),
+            "{}",
+            background.agent_output(id).unwrap()
+        );
+        assert!(background.drain_finished().is_empty());
+        assert!(background.agent_send(id, "too late").is_err());
+        assert!(background.agent_cancel(id).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_subagent_output_keeps_status_with_long_output() {
+        let root = background_root("long");
+        let long = "x".repeat(20_000);
+        let (provider, _handle) = scripted(vec![vec![StreamEvent::Text(long), StreamEvent::Done]]);
+        let agent = spawn_background(
+            "long job".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let event = wait_event(&mut background, Duration::from_secs(5)).expect("finished event");
+        assert_eq!(event.status, "done");
+        let output = background.agent_output(id).unwrap();
+        assert!(
+            output.starts_with("status: done\n"),
+            "{}",
+            output.chars().take(60).collect::<String>()
+        );
+        assert!(output.contains('…'), "tail marker expected");
+        assert!(
+            output.chars().count() <= "status: done\n".chars().count() + 16_001,
+            "{}",
+            output.chars().count()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancelling_a_done_agent_keeps_its_pending_event() {
+        let root = background_root("done-cancel");
+        let (provider, _handle) = scripted(vec![vec![
+            StreamEvent::Text("answer".to_owned()),
+            StreamEvent::Done,
+        ]]);
+        let agent = spawn_background(
+            "say hi".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !background
+            .agent_output(id)
+            .unwrap()
+            .starts_with("status: done")
+        {
+            assert!(std::time::Instant::now() < deadline, "agent never finished");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            background.agent_cancel(id).unwrap(),
+            format!("cancelled subagent {id}")
+        );
+        let events = background.drain_finished();
+        assert_eq!(events.len(), 1, "pending completion event is preserved");
+        assert_eq!(events[0].status, "done");
+        assert!(events[0].tail.contains("answer"), "{}", events[0].tail);
+        assert!(
+            background
+                .agent_output(id)
+                .unwrap()
+                .starts_with("status: cancelled")
+        );
+        assert!(background.agent_cancel(id).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

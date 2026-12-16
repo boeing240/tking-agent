@@ -427,6 +427,10 @@ impl Agent {
         if running > 0 {
             parts.push(format!("bg {running}"));
         }
+        let agents = self.background.agents_running();
+        if agents > 0 {
+            parts.push(format!("agents {agents}"));
+        }
         parts
     }
 
@@ -907,21 +911,40 @@ impl Agent {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                         match task_args(&args) {
-                            Ok((prompt, provider_name, max_steps)) => {
-                                match self.task_provider(provider_name.as_deref()) {
-                                    Ok(provider) => parallel.push((
-                                        index,
-                                        prompt,
-                                        provider,
-                                        max_steps,
-                                        Instant::now(),
-                                    )),
-                                    Err(err) => {
-                                        outcomes[index] =
-                                            Some((ToolOutcome::err(err), Duration::ZERO));
+                            Ok(task) => match self.task_provider(task.provider.as_deref()) {
+                                Ok(provider) => {
+                                    if task.background {
+                                        let started = Instant::now();
+                                        let handle = subagent::spawn_background(
+                                            task.prompt,
+                                            provider,
+                                            self.config.clone(),
+                                            self.root.clone(),
+                                            task.max_steps,
+                                        );
+                                        let id = self.background.register_agent(handle);
+                                        outcomes[index] = Some((
+                                            ToolOutcome::ok(format!(
+                                                "started background subagent {id}"
+                                            )),
+                                            started.elapsed(),
+                                        ));
+                                        self.update_status(tui);
+                                        tui.refresh_footer();
+                                    } else {
+                                        parallel.push((
+                                            index,
+                                            task.prompt,
+                                            provider,
+                                            task.max_steps,
+                                            Instant::now(),
+                                        ));
                                     }
                                 }
-                            }
+                                Err(err) => {
+                                    outcomes[index] = Some((ToolOutcome::err(err), Duration::ZERO));
+                                }
+                            },
                             Err(err) => {
                                 outcomes[index] = Some((ToolOutcome::err(err), Duration::ZERO));
                             }
@@ -1087,6 +1110,7 @@ impl Agent {
                 todos: &mut self.todos,
                 background: &mut self.background,
                 shell: &mut self.shell,
+                cancel: None,
                 tick: Some(&mut tick),
                 interactive: true,
             };
@@ -1152,14 +1176,21 @@ impl Agent {
             .unwrap_or(DEFAULT_CONTEXT_WINDOW)
     }
 
-    fn drain_background_events(&mut self, tui: &mut Tui) -> Result<(), String> {
+    pub fn drain_background_events(&mut self, tui: &mut Tui) -> Result<bool, String> {
         let mut drained = false;
         for event in self.background.drain_finished() {
             drained = true;
-            let content = format!(
-                "[background task {} finished: {}]\n{}",
-                event.id, event.status, event.tail
-            );
+            let content = if event.agent {
+                format!(
+                    "[background subagent {} finished: {}]\n{}",
+                    event.id, event.status, event.tail
+                )
+            } else {
+                format!(
+                    "[background task {} finished: {}]\n{}",
+                    event.id, event.status, event.tail
+                )
+            };
             tui.print_styled(&content, tui.theme.dim);
             let message = Message::user(content);
             self.session.append(&message)?;
@@ -1169,7 +1200,7 @@ impl Agent {
             self.update_status(tui);
             tui.refresh_footer();
         }
-        Ok(())
+        Ok(drained)
     }
 
     fn maybe_compact(&mut self, tui: &mut Tui) {
@@ -1303,6 +1334,7 @@ impl Agent {
             "You are the Agent extension inside the tking terminal, working in {}.\n\
              Use the available tools to inspect and change the workspace. Prefer read, glob and grep before editing.\n\
              shell: visible=true runs the command in the linked tking pane where the user sees it; background=true starts a long job; default captures output.\n\
+             task: delegate to a subagent with its own context; background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
              todo: keep a phase plan (phases: [{{name, items}}], each item {{text, status: pending|in_progress|done}}); use updates to change statuses without rewriting the list.\n\
              Keep replies concise and actionable.\n",
             self.root.display()
@@ -1395,6 +1427,7 @@ pub fn is_read_only(name: &str) -> bool {
             | "todo"
             | "lsp_diagnostics"
             | "bash_output"
+            | "task_output"
             | "ask_user"
     )
 }
@@ -1550,7 +1583,15 @@ pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
     bridge_notify && elapsed >= NOTIFY_AFTER
 }
 
-fn task_args(args: &Value) -> Result<(String, Option<String>, usize), String> {
+#[derive(Debug)]
+struct TaskArgs {
+    prompt: String,
+    provider: Option<String>,
+    max_steps: usize,
+    background: bool,
+}
+
+fn task_args(args: &Value) -> Result<TaskArgs, String> {
     let prompt = args
         .get("prompt")
         .and_then(Value::as_str)
@@ -1575,7 +1616,17 @@ fn task_args(args: &Value) -> Result<(String, Option<String>, usize), String> {
             .ok_or_else(|| "`max_steps` must be a positive integer".to_owned())?
             .min(subagent::MAX_STEPS as u64) as usize,
     };
-    Ok((prompt, provider, max_steps))
+    let background = match args.get("background") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("`background` must be a boolean".to_owned()),
+    };
+    Ok(TaskArgs {
+        prompt,
+        provider,
+        max_steps,
+        background,
+    })
 }
 
 fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Duration) {
@@ -2292,18 +2343,22 @@ mod tests {
 
     #[test]
     fn task_args_parse_optional_provider_and_max_steps() {
-        let (prompt, provider, steps) = task_args(&json!({"prompt": "do it"})).unwrap();
-        assert_eq!(prompt, "do it");
-        assert_eq!(provider, None);
-        assert_eq!(steps, 8);
-        let (_, provider, steps) =
-            task_args(&json!({"prompt": "do it", "provider": " other ", "max_steps": 3})).unwrap();
-        assert_eq!(provider.as_deref(), Some("other"));
-        assert_eq!(steps, 3);
-        let (_, provider, steps) =
+        let task = task_args(&json!({"prompt": "do it"})).unwrap();
+        assert_eq!(task.prompt, "do it");
+        assert_eq!(task.provider, None);
+        assert_eq!(task.max_steps, 8);
+        assert!(!task.background);
+        let task = task_args(
+            &json!({"prompt": "do it", "provider": " other ", "max_steps": 3, "background": true}),
+        )
+        .unwrap();
+        assert_eq!(task.provider.as_deref(), Some("other"));
+        assert_eq!(task.max_steps, 3);
+        assert!(task.background);
+        let task =
             task_args(&json!({"prompt": "do it", "provider": "  ", "max_steps": 100})).unwrap();
-        assert_eq!(provider, None);
-        assert_eq!(steps, 32);
+        assert_eq!(task.provider, None);
+        assert_eq!(task.max_steps, 32);
         assert!(
             task_args(&json!({"prompt": "  "}))
                 .unwrap_err()
@@ -2323,6 +2378,11 @@ mod tests {
             task_args(&json!({"prompt": "x", "provider": 3}))
                 .unwrap_err()
                 .contains("`provider` must be a string")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "background": "yes"}))
+                .unwrap_err()
+                .contains("`background` must be a boolean")
         );
     }
 
@@ -2402,6 +2462,171 @@ mod tests {
             "{}",
             outcomes[0].0.content
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct ScriptedProvider {
+        turns: Mutex<Vec<Vec<StreamEvent>>>,
+        delay: Duration,
+        requests: Mutex<Vec<Request>>,
+    }
+
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted-model"
+        }
+
+        fn stream(
+            &self,
+            request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            self.requests.lock().unwrap().push(request.clone());
+            thread::sleep(self.delay);
+            let mut turns = self.turns.lock().unwrap();
+            if turns.is_empty() {
+                return Err("no scripted turns left".to_owned());
+            }
+            for event in turns.remove(0) {
+                on_event(event);
+            }
+            Ok(())
+        }
+    }
+
+    fn task_call(id: &str, name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        }
+    }
+
+    fn finished_events(agent: &Agent) -> usize {
+        agent
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .contains("[background subagent 1 finished: done]")
+            })
+            .count()
+    }
+
+    #[test]
+    fn background_task_spawns_agent_badge_and_drains_events() {
+        let root = std::env::temp_dir().join(format!("tking-agent-bg-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                vec![StreamEvent::Text("bg answer".to_owned()), StreamEvent::Done],
+                vec![
+                    StreamEvent::Text("after send".to_owned()),
+                    StreamEvent::Done,
+                ],
+            ]),
+            delay: Duration::from_millis(300),
+            requests: Mutex::new(Vec::new()),
+        });
+        for tool in ["task", "task_send", "task_cancel"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+
+        let started = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "bg job", "background": true}),
+            )],
+            &mut tui,
+        );
+        assert!(!started[0].0.is_error, "{}", started[0].0.content);
+        assert_eq!(started[0].0.content, "started background subagent 1");
+        assert!(
+            tui.status_right.iter().any(|part| part == "agents 1"),
+            "{:?}",
+            tui.status_right
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished_events(&agent) == 0 {
+            agent.drain_background_events(&mut tui).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "no finished event: {:?}",
+                agent.messages
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let event = agent.messages.last().unwrap().content.clone();
+        assert!(
+            event.contains("[background subagent 1 finished: done]"),
+            "{event}"
+        );
+        assert!(event.contains("bg answer"), "{event}");
+        assert!(!tui.status_right.iter().any(|part| part == "agents 1"));
+
+        let output = agent.run_calls(
+            &[task_call("t2", "task_output", json!({"task_id": 1}))],
+            &mut tui,
+        );
+        assert!(!output[0].0.is_error, "{}", output[0].0.content);
+        assert!(
+            output[0].0.content.contains("status: done"),
+            "{}",
+            output[0].0.content
+        );
+        assert!(
+            output[0].0.content.contains("bg answer"),
+            "{}",
+            output[0].0.content
+        );
+
+        let sent = agent.run_calls(
+            &[task_call(
+                "t3",
+                "task_send",
+                json!({"task_id": 1, "message": "follow up"}),
+            )],
+            &mut tui,
+        );
+        assert_eq!(sent[0].0.content, "sent message to subagent 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished_events(&agent) < 2 {
+            agent.drain_background_events(&mut tui).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "no second finished event: {:?}",
+                agent.messages
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            agent
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("after send")
+        );
+
+        let cancelled = agent.run_calls(
+            &[task_call("t4", "task_cancel", json!({"task_id": 1}))],
+            &mut tui,
+        );
+        assert_eq!(cancelled[0].0.content, "cancelled subagent 1");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -170,8 +170,9 @@ impl Config {
         }
         match tool {
             "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
-            | "lsp_diagnostics" | "ask_user" => Policy::Allow,
-            "write" | "edit" | "shell" | "task" | "bash_kill" | "mcp" | "lsp" => Policy::Ask,
+            | "task_output" | "lsp_diagnostics" | "ask_user" => Policy::Allow,
+            "write" | "edit" | "shell" | "task" | "task_send" | "task_cancel" | "bash_kill"
+            | "mcp" | "lsp" => Policy::Ask,
             _ => Policy::Ask,
         }
     }
@@ -311,6 +312,9 @@ mod tests {
         assert!(config.provider("anthropic").is_some());
         assert_eq!(config.policy("read"), Policy::Allow);
         assert_eq!(config.policy("shell"), Policy::Ask);
+        assert_eq!(config.policy("task_output"), Policy::Allow);
+        assert_eq!(config.policy("task_send"), Policy::Ask);
+        assert_eq!(config.policy("task_cancel"), Policy::Ask);
         assert_eq!(config.policy("mcp__x__y"), Policy::Ask);
     }
 

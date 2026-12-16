@@ -14,6 +14,7 @@ use crate::bridge::Bridge;
 use crate::cancel;
 use crate::config::Config;
 use crate::provider::ToolSpec;
+use crate::subagent::BackgroundAgent;
 use crate::{memory, skills};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +93,7 @@ impl From<TodoItemRaw> for TodoItem {
 pub struct BackgroundTasks {
     next_id: u64,
     tasks: HashMap<u64, BgTask>,
+    agents: HashMap<u64, BackgroundAgent>,
 }
 
 struct BgTask {
@@ -107,6 +109,7 @@ pub struct BgEvent {
     pub id: u64,
     pub status: String,
     pub tail: String,
+    pub agent: bool,
 }
 
 fn exit_label(status: &std::process::ExitStatus) -> String {
@@ -202,6 +205,9 @@ impl BackgroundTasks {
                 kill_tree(&mut task.child);
             }
         }
+        for agent in self.agents.values() {
+            let _ = agent.cancel();
+        }
     }
 
     pub fn running_count(&self) -> usize {
@@ -209,6 +215,50 @@ impl BackgroundTasks {
             .values()
             .filter(|task| task.status.is_none())
             .count()
+    }
+
+    pub fn agents_running(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|agent| agent.is_running())
+            .count()
+    }
+
+    pub fn register_agent(&mut self, agent: BackgroundAgent) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.agents.insert(id, agent);
+        id
+    }
+
+    pub fn agent_output(&self, id: u64) -> Result<String, String> {
+        let agent = self
+            .agents
+            .get(&id)
+            .ok_or_else(|| format!("no background subagent {id}"))?;
+        Ok(format!(
+            "status: {}\n{}",
+            agent.status(),
+            agent.tail(16_000)
+        ))
+    }
+
+    pub fn agent_send(&self, id: u64, message: &str) -> Result<String, String> {
+        let agent = self
+            .agents
+            .get(&id)
+            .ok_or_else(|| format!("no background subagent {id}"))?;
+        agent.send(message)?;
+        Ok(format!("sent message to subagent {id}"))
+    }
+
+    pub fn agent_cancel(&self, id: u64) -> Result<String, String> {
+        let agent = self
+            .agents
+            .get(&id)
+            .ok_or_else(|| format!("no background subagent {id}"))?;
+        agent.cancel()?;
+        Ok(format!("cancelled subagent {id}"))
     }
 
     pub fn drain_finished(&mut self) -> Vec<BgEvent> {
@@ -234,6 +284,18 @@ impl BackgroundTasks {
                 id: *id,
                 status,
                 tail,
+                agent: false,
+            });
+        }
+        for (id, agent) in self.agents.iter() {
+            let Some(status) = agent.take_event() else {
+                continue;
+            };
+            events.push(BgEvent {
+                id: *id,
+                status,
+                tail: agent.tail(400),
+                agent: true,
             });
         }
         events.sort_by_key(|event| event.id);
@@ -571,6 +633,7 @@ pub struct ToolContext<'a> {
     pub todos: &'a mut Vec<TodoItem>,
     pub background: &'a mut BackgroundTasks,
     pub shell: &'a mut PersistentShell,
+    pub cancel: Option<&'a dyn Fn() -> bool>,
     pub tick: Option<&'a mut dyn FnMut()>,
     pub interactive: bool,
 }
@@ -595,6 +658,9 @@ fn execute_inner(name: &str, args: &Value, ctx: &mut ToolContext<'_>) -> Result<
         "memory" => tool_memory(args, ctx),
         "bash_output" => tool_bash_output(args, ctx),
         "bash_kill" => tool_bash_kill(args, ctx),
+        "task_output" => tool_task_output(args, ctx),
+        "task_send" => tool_task_send(args, ctx),
+        "task_cancel" => tool_task_cancel(args, ctx),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -929,7 +995,11 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         .unwrap_or(ctx.config.shell_timeout_ms)
         .clamp(1_000, 600_000);
     let interactive = ctx.interactive;
+    let extra_cancel = ctx.cancel;
     let cancel_fn = move || {
+        if let Some(cancel) = extra_cancel {
+            return cancel();
+        }
         if interactive {
             cancel::poll()
         } else {
@@ -949,7 +1019,7 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
     )
 }
 
-fn tail_chars(text: &str, limit: usize) -> String {
+pub fn tail_chars(text: &str, limit: usize) -> String {
     let count = text.chars().count();
     if count <= limit {
         return text.to_owned();
@@ -1179,6 +1249,25 @@ fn tool_bash_kill(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, Str
     ctx.background.kill(id)
 }
 
+fn tool_task_output(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let id = arg_u64(args, "task_id")?;
+    ctx.background.agent_output(id)
+}
+
+fn tool_task_send(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let id = arg_u64(args, "task_id")?;
+    let message = arg_str(args, "message")?;
+    if message.trim().is_empty() {
+        return Err("empty `message`".to_owned());
+    }
+    ctx.background.agent_send(id, &message)
+}
+
+fn tool_task_cancel(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let id = arg_u64(args, "task_id")?;
+    ctx.background.agent_cancel(id)
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -1313,16 +1402,47 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task".to_owned(),
-            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32).".to_owned(),
+            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32); background=true returns a task id instead of waiting.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
                     "description": {"type": "string"},
                     "provider": {"type": "string", "description": "Provider name from config; defaults to the current provider."},
-                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum tool steps for the subagent (default 8, max 32)."}
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum tool steps for the subagent (default 8, max 32)."},
+                    "background": {"type": "boolean", "description": "Run the subagent in the background; returns a task id."}
                 },
                 "required": ["prompt"]
+            }),
+        },
+        ToolSpec {
+            name: "task_output".to_owned(),
+            description: "Read the current output and status of a background subagent.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "number"}},
+                "required": ["task_id"]
+            }),
+        },
+        ToolSpec {
+            name: "task_send".to_owned(),
+            description: "Send a follow-up message to a background subagent and continue it.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "number"},
+                    "message": {"type": "string"}
+                },
+                "required": ["task_id", "message"]
+            }),
+        },
+        ToolSpec {
+            name: "task_cancel".to_owned(),
+            description: "Stop a background subagent.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "number"}},
+                "required": ["task_id"]
             }),
         },
         ToolSpec {
@@ -1416,6 +1536,7 @@ mod tests {
             todos,
             background,
             shell,
+            cancel: None,
             tick: None,
             interactive: false,
         }
@@ -1761,6 +1882,71 @@ mod tests {
     }
 
     #[test]
+    fn task_tools_report_missing_subagents_and_empty_messages() {
+        let root = temp_root("tasktools");
+        let config = Config::default();
+        let mut todos = Vec::new();
+        let mut background = BackgroundTasks::default();
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
+        let missing = execute("task_output", &json!({"task_id": 99}), &mut ctx);
+        assert!(missing.is_error);
+        assert!(missing.content.contains("no background subagent 99"));
+        let empty = execute(
+            "task_send",
+            &json!({"task_id": 99, "message": "  "}),
+            &mut ctx,
+        );
+        assert!(empty.is_error);
+        assert!(empty.content.contains("empty `message`"));
+        let cancel = execute("task_cancel", &json!({"task_id": 99}), &mut ctx);
+        assert!(cancel.is_error);
+        assert!(cancel.content.contains("no background subagent 99"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_honours_the_context_cancel_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp_root("shellctxcancel");
+        let config = Config::default();
+        let mut todos = Vec::new();
+        let mut background = BackgroundTasks::default();
+        let mut shell = PersistentShell::new(root.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&flag);
+        let cancel = move || flag_clone.load(Ordering::SeqCst);
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let outcome = {
+            let mut ctx = ToolContext {
+                root: root.clone(),
+                config: &config,
+                bridge: None,
+                todos: &mut todos,
+                background: &mut background,
+                shell: &mut shell,
+                cancel: Some(&cancel),
+                tick: None,
+                interactive: true,
+            };
+            execute(
+                "shell",
+                &json!({"command": "ping -n 30 127.0.0.1 >nul"}),
+                &mut ctx,
+            )
+        };
+        setter.join().unwrap();
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("cancelled"), "{}", outcome.content);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn background_tasks_report_finished_events_once() {
         let root = temp_root("bgevent");
         let mut background = BackgroundTasks::default();
@@ -1777,6 +1963,7 @@ mod tests {
         assert_eq!(events.len(), 1, "one finished event");
         assert_eq!(events[0].id, id);
         assert_eq!(events[0].status, "exited 0");
+        assert!(!events[0].agent);
         assert!(events[0].tail.contains("bg-done"), "{}", events[0].tail);
         assert!(background.drain_finished().is_empty());
         assert_eq!(background.running_count(), 0);

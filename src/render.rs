@@ -195,10 +195,15 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
         }
         "task" => {
             let description = get("description");
-            if description.is_empty() {
+            let text = if description.is_empty() {
                 one_line(get("prompt"), 80)
             } else {
                 one_line(description, 80)
+            };
+            if value.get("background").and_then(Value::as_bool) == Some(true) {
+                format!("background · {text}")
+            } else {
+                text
             }
         }
         "todo" => {
@@ -220,7 +225,18 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
             .trim()
             .to_owned(),
         "skill" => one_line(get("name"), 60),
-        "bash_output" | "bash_kill" => format!("#{}", value["task_id"].as_u64().unwrap_or(0)),
+        "bash_output" | "bash_kill" | "task_output" | "task_cancel" => {
+            format!("#{}", value["task_id"].as_u64().unwrap_or(0))
+        }
+        "task_send" => {
+            let id = value["task_id"].as_u64().unwrap_or(0);
+            let message = one_line(get("message"), 60);
+            if message.is_empty() {
+                format!("#{id}")
+            } else {
+                format!("#{id} · {message}")
+            }
+        }
         "ask_user" => one_line(get("question"), 80),
         _ => one_line(args, 80),
     };
@@ -378,6 +394,21 @@ mod tests {
                 r#"{"prompt":"do it","description":"read the repo"}"#
             ),
             ("task".to_owned(), "read the repo".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "task",
+                r#"{"prompt":"do it","description":"read the repo","background":true}"#
+            ),
+            ("task".to_owned(), "background · read the repo".to_owned())
+        );
+        assert_eq!(
+            tool_call_line("task_output", r#"{"task_id":3}"#),
+            ("task_output".to_owned(), "#3".to_owned())
+        );
+        assert_eq!(
+            tool_call_line("task_send", r#"{"task_id":3,"message":"continue"}"#),
+            ("task_send".to_owned(), "#3 · continue".to_owned())
         );
         assert_eq!(
             tool_call_line("shell", r#"{"command":"npm run dev","background":true}"#),

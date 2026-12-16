@@ -72,11 +72,11 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 - Project instructions: on every turn the agent reads `AGENTS.md` and `CLAUDE.md` from the project root up to your home directory (never above), general to specific, 16 KB per file and 32 KB total, and adds them to the system prompt as `# Project instructions`.
 - Project memory: notes live in `%APPDATA%\tking-agent\memory\projects\<project-hash>\*.md`, global notes in `%APPDATA%\tking-agent\memory\*.md`. The `memory` tool takes `scope: "project" | "global"` (default `project`); `read` falls back from project to global. `/remember text` appends to the project `notes` note. Project and global `notes` are included in the system prompt within a 6 KB budget, other notes are listed by name and first line.
 - The persistent `shell` keeps `cd` and environment between calls; a timeout or cancel kills the process tree and restarts the shell.
-- Background tasks (`shell background:true`) report completion back into the turn and show as `bg N` in the status.
+- Background tasks (`shell background:true`, `task background:true`) report completion back into the turn; running shells show as `bg N` and background subagents as `agents N` in the status.
 
 ## UI
 
-- Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: phase · current · bg N`; the right side shrinks on narrow terminals.
+- Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: phase · current · bg N · agents N`; the right side shrinks on narrow terminals.
 - During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
 - Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists.
 - `/model` and `/resume` without an argument open a chooser; `/resume <query>` searches session ids and message text and highlights the match in the chooser; `/fork [id]` branches the current (or named) session into a new one and switches to it; `/open <path>` opens a folder (or a file's folder) in a new tking pane, `/panes` lists tking panes, `/focus <id>` focuses one, and `/type <text>` types into the linked pane; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.
@@ -85,9 +85,9 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## Tools
 
-`read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel subagents), `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
+`read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel or background subagents), `task_output`, `task_send`, `task_cancel`, `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
 
-`task { prompt, description?, provider?, max_steps? }` runs subagents in parallel with their own context; `provider` selects a configured provider (default: the current one) and `max_steps` limits tool steps (default 8, max 32).
+`task { prompt, description?, provider?, max_steps?, background? }` runs subagents in parallel with their own context; `provider` selects a configured provider (default: the current one), `max_steps` limits tool steps (default 8, max 32), and `background: true` returns a task id instead of waiting. Background subagents report completion back into the turn and accept follow-ups: `task_output { task_id }` shows status (`running`/`done`/`failed: ...`/`cancelled`) and output tail, `task_send { task_id, message }` continues a finished, failed or running subagent, `task_cancel { task_id }` stops it. A finished subagent stays parked for follow-ups until `task_cancel` or shutdown.
 
 `ask_user { question, options?, allow_free_text? }` asks the user: with `options` it opens a chooser (plus `Other…` when free text is allowed), without options it reads a line of text.
 
