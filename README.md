@@ -16,7 +16,7 @@ Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane.
 
 | Key | Action |
 | --- | --- |
-| Enter | send (or accept the highlighted completion) |
+| Enter | send |
 | Shift+Enter | newline |
 | Tab | accept completion |
 | Up / Down | completion list, then multiline cursor, then history |

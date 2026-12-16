@@ -228,7 +228,7 @@ pub struct Tui {
     history_path: PathBuf,
     history_index: Option<usize>,
     stashed: String,
-    live_drawn: bool,
+    drawn_layout: Option<LiveLayout>,
     raw: bool,
     turn_active: bool,
     footer_drawn: bool,
@@ -263,7 +263,7 @@ impl Tui {
             history_path: config::home().join("history"),
             history_index: None,
             stashed: String::new(),
-            live_drawn: false,
+            drawn_layout: None,
             raw: false,
             turn_active: false,
             footer_drawn: false,
@@ -301,13 +301,17 @@ impl Tui {
     }
 
     pub fn clear_live(&mut self) {
-        self.clear_footer();
-        if !self.live_drawn {
-            return;
+        if let Some(sequence) = self.clear_frame() {
+            self.write_out(&sequence);
         }
-        let sequence = self.live_clear_sequence(self.terminal_width());
-        self.write_out(&sequence);
-        self.live_drawn = false;
+    }
+
+    /// Erases the frame that was actually drawn last, not one recomputed from
+    /// the current state: the completion list may have shrunk or closed since.
+    fn clear_frame(&mut self) -> Option<String> {
+        self.clear_footer();
+        let layout = self.drawn_layout.take()?;
+        Some(self.live_clear_sequence(&layout))
     }
 
     pub fn set_phase(&mut self, label: &str) {
@@ -485,12 +489,18 @@ impl Tui {
     }
 
     pub fn draw_live(&mut self) {
-        if self.live_drawn {
+        if self.drawn_layout.is_some() {
             self.clear_live();
         }
-        let sequence = self.live_draw_sequence(self.terminal_width());
+        let sequence = self.draw_frame(self.terminal_width());
         self.write_out(&sequence);
-        self.live_drawn = true;
+    }
+
+    fn draw_frame(&mut self, width: usize) -> String {
+        let layout = self.live_layout(width);
+        let sequence = self.live_draw_sequence(width);
+        self.drawn_layout = Some(layout);
+        sequence
     }
 
     /// The terminal width in cells.
@@ -534,10 +544,9 @@ impl Tui {
         }
     }
 
-    /// The escape sequence that erases the live region and leaves the cursor
-    /// on the status row.
-    fn live_clear_sequence(&self, width: usize) -> String {
-        let layout = self.live_layout(width);
+    /// The escape sequence that erases a drawn live region and leaves the
+    /// cursor on the status row.
+    fn live_clear_sequence(&self, layout: &LiveLayout) -> String {
         let mut out = Vec::new();
         let _ = execute!(
             out,
@@ -1008,22 +1017,14 @@ impl Tui {
         Some(result)
     }
 
-    fn completion_changes_input(&self) -> bool {
-        self.completion_result()
-            .map(|result| result != self.input)
-            .unwrap_or(false)
-    }
-
-    fn accept_completion(&mut self) -> bool {
+    fn accept_completion(&mut self) {
         let Some(result) = self.completion_result() else {
-            return false;
+            return;
         };
-        let changed = result != self.input;
         self.input = result;
         self.cursor = self.input.chars().count();
         self.completion_dismissed = None;
         self.completion = self.compute_completion();
-        changed
     }
 
     fn completion_move(&mut self, delta: isize) {
@@ -1055,9 +1056,6 @@ impl Tui {
                 InputAction::None
             }
             KeyCode::Enter => {
-                if self.completion_changes_input() && self.accept_completion() {
-                    return InputAction::None;
-                }
                 let text = std::mem::take(&mut self.input);
                 self.cursor = 0;
                 self.history_index = None;
@@ -1467,7 +1465,7 @@ mod tests {
         tui.status = "agent status".to_owned();
         for ch in "ыыыыы".chars() {
             tui.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
-            let clear = tui.live_clear_sequence(80);
+            let clear = tui.live_clear_sequence(&tui.live_layout(80));
             assert!(
                 clear.contains("\x1b[1A"),
                 "the clear moves up one row to the status line: {clear:?}"
@@ -1497,7 +1495,10 @@ mod tests {
         let layout = tui.live_layout(10);
         assert_eq!((layout.cursor_row, layout.cursor_column), (1, 5));
         assert_eq!(layout.rows, 2);
-        assert!(tui.live_clear_sequence(10).contains("\x1b[2A"));
+        assert!(
+            tui.live_clear_sequence(&tui.live_layout(10))
+                .contains("\x1b[2A")
+        );
 
         tui.input = "ab\ncd".to_owned();
         tui.cursor = 5;
@@ -1507,7 +1508,10 @@ mod tests {
         tui.cursor = 1;
         let layout = tui.live_layout(80);
         assert_eq!((layout.cursor_row, layout.cursor_column), (0, 3));
-        assert!(tui.live_clear_sequence(80).contains("\x1b[1A"));
+        assert!(
+            tui.live_clear_sequence(&tui.live_layout(80))
+                .contains("\x1b[1A")
+        );
         assert!(tui.live_draw_sequence(80).contains("\x1b[1A"));
     }
 
@@ -1578,7 +1582,7 @@ mod tests {
         tui.cursor = 2;
         for width in 0..5 {
             let _ = tui.live_draw_sequence(width);
-            let _ = tui.live_clear_sequence(width);
+            let _ = tui.live_clear_sequence(&tui.live_layout(width));
             let _ = tui.footer_line(width);
             let _ = tui.status_line_with_width(width);
         }
@@ -1684,7 +1688,7 @@ mod tests {
         tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
         tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(tui.completion().unwrap().selected, 1);
-        tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        tui.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(tui.input, "/model starimg");
         assert!(tui.completion().is_some());
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -1715,7 +1719,7 @@ mod tests {
         assert_eq!(layout.overlay_rows, COMPLETION_VISIBLE);
         let draw = tui.live_draw_sequence(80);
         assert!(draw.contains("/model"), "{draw}");
-        let clear = tui.live_clear_sequence(80);
+        let clear = tui.live_clear_sequence(&layout);
         assert!(
             clear.contains(&format!("\x1b[{}A", 1 + layout.overlay_rows)),
             "{clear:?}"
@@ -1728,6 +1732,48 @@ mod tests {
         assert_eq!(layout.overlay_rows, 1);
         let draw = tui.live_draw_sequence(80);
         assert!(draw.contains("provider"), "{draw}");
+    }
+
+    #[test]
+    fn clear_erases_the_overlay_rows_that_were_actually_drawn() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "/");
+        let draw = tui.draw_frame(80);
+        assert!(draw.contains("/model"), "{draw}");
+        assert_eq!(tui.drawn_layout.unwrap().overlay_rows, COMPLETION_VISIBLE);
+
+        // The list shrinks after a filter narrows it.
+        type_text(&mut tui, "mo");
+        assert_eq!(tui.live_layout(80).overlay_rows, 1);
+        let clear = tui.clear_frame().unwrap();
+        assert!(
+            clear.contains(&format!("\x1b[{}A", 1 + COMPLETION_VISIBLE)),
+            "the clear must cover the six rows drawn earlier: {clear:?}"
+        );
+
+        // Esc closes the list; the next clear still erases the one-row frame.
+        let _ = tui.draw_frame(80);
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(tui.live_layout(80).overlay_rows, 0);
+        let clear = tui.clear_frame().unwrap();
+        assert!(clear.contains("\x1b[2A"), "{clear:?}");
+        assert!(tui.drawn_layout.is_none());
+    }
+
+    #[test]
+    fn enter_sends_while_the_completion_list_is_open() {
+        let mut tui = Tui::new();
+        tui.providers = vec!["openai".to_owned(), "starimg".to_owned()];
+        type_text(&mut tui, "/model");
+        assert!(tui.completion().is_some());
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("/model".to_owned()));
+        assert!(tui.completion().is_none());
+
+        type_text(&mut tui, "/model ");
+        assert_eq!(tui.completion().unwrap().items.len(), 2);
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("/model ".to_owned()));
     }
 
     #[test]
