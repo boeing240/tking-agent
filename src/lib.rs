@@ -236,7 +236,7 @@ impl Agent {
                     Session::fork(&self.root, &source)?
                 } else {
                     (
-                        Session::from_messages(&self.root, &self.messages)?,
+                        Session::from_messages(&self.root, &self.messages, &source)?,
                         self.messages.clone(),
                     )
                 };
@@ -257,6 +257,68 @@ impl Agent {
             )),
             Err(err) => tui.print_line(&format!("error: {err}")),
         }
+    }
+
+    fn open_in_tking(&mut self, path: Option<&str>) -> Result<String, String> {
+        let path = path
+            .map(|path| path.trim().trim_matches('"').trim())
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| "usage: /open <path>".to_owned())?;
+        let candidate = Path::new(path);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            self.root.join(candidate)
+        };
+        let (dir, file) = if full.is_dir() {
+            (full, None)
+        } else if full.is_file() {
+            let parent = full
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| format!("cannot open {}", full.display()))?;
+            (parent, Some(full))
+        } else {
+            return Err(format!("no such path: {}", full.display()));
+        };
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err("no tking bridge (run the agent inside tking)".to_owned());
+        };
+        let dir_text = dir.to_string_lossy().into_owned();
+        let pane = bridge.workspace_open(Some(&dir_text))?;
+        Ok(match file {
+            Some(file) => format!("opened pane {pane} at {dir_text} for {}", file.display()),
+            None => format!("opened pane {pane} at {dir_text}"),
+        })
+    }
+
+    fn list_tking_panes(&mut self) -> Result<String, String> {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err("no tking bridge (run the agent inside tking)".to_owned());
+        };
+        let value = bridge.workspace_list()?;
+        Ok(format_panes(&value))
+    }
+
+    fn focus_tking_pane(&mut self, id: Option<&str>) -> Result<String, String> {
+        let id = id.ok_or_else(|| "usage: /focus <pane id>".to_owned())?;
+        let pane: u64 = id.parse().map_err(|_| format!("invalid pane id `{id}`"))?;
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err("no tking bridge (run the agent inside tking)".to_owned());
+        };
+        let pane = bridge.workspace_focus(pane)?;
+        Ok(format!("focused pane {pane}"))
+    }
+
+    fn type_in_tking_pane(&mut self, text: Option<&str>) -> Result<String, String> {
+        let text = text
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| "usage: /type <text>".to_owned())?;
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err("no tking bridge (run the agent inside tking)".to_owned());
+        };
+        let result = bridge.pane_type(text)?;
+        Ok(format!("typed into pane {result}"))
     }
 
     pub fn attach_context(&mut self) {
@@ -540,6 +602,22 @@ impl Agent {
                     self.bridge.as_ref().and_then(|bridge| bridge.linked),
                 ));
             }
+            SlashCommand::Open(path) => match self.open_in_tking(path.as_deref()) {
+                Ok(message) => tui.print_line(&message),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
+            SlashCommand::Panes => match self.list_tking_panes() {
+                Ok(text) => tui.print_line(&text),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
+            SlashCommand::Focus(id) => match self.focus_tking_pane(id.as_deref()) {
+                Ok(message) => tui.print_line(&message),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
+            SlashCommand::Type(text) => match self.type_in_tking_pane(text.as_deref()) {
+                Ok(message) => tui.print_line(&message),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
             SlashCommand::Plan => {
                 self.plan_mode = !self.plan_mode;
                 tui.print_line(if self.plan_mode {
@@ -1316,6 +1394,38 @@ pub fn quote_selection(prompt: &str, selection: Option<&str>) -> String {
     }
 }
 
+pub fn format_panes(value: &Value) -> String {
+    let panes = value["panes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if panes.is_empty() {
+        return "no panes".to_owned();
+    }
+    panes
+        .iter()
+        .map(|pane| {
+            let marker = if pane["focused"].as_bool().unwrap_or(false) {
+                "*"
+            } else {
+                " "
+            };
+            let id = pane["pane"].as_u64().unwrap_or(0);
+            let tab = pane["tab"].as_u64().unwrap_or(0);
+            let mut line = format!("{marker} {id}  tab {tab}");
+            let title = pane["title"].as_str().unwrap_or_default().trim();
+            if !title.is_empty() {
+                line.push_str("  ");
+                line.push_str(title);
+            }
+            let cwd = pane["cwd"].as_str().unwrap_or_default().trim();
+            if !cwd.is_empty() {
+                line.push_str("  ");
+                line.push_str(cwd);
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn format_context(context: &Value, linked: Option<u64>) -> String {
     if !context.is_object() {
         return "Linked pane: none".to_owned();
@@ -1516,6 +1626,7 @@ pub fn input_action_name(action: &InputAction) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Mutex;
 
     #[test]
     fn context_formats_cwd_last_command_and_viewport_tail() {
@@ -1686,6 +1797,267 @@ mod tests {
         assert!(agent.handle_slash("/fork", &mut tui));
         assert_ne!(agent.session.id(), cleared);
         assert!(agent.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn test_agent(root: &Path, bridge: Option<Bridge>) -> Agent {
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.default_provider = "local".to_owned();
+        let config_path = root.join("config.json");
+        let provider = provider::create(&config, "local").unwrap();
+        let session = Session::new(root).unwrap();
+        Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "local".to_owned(),
+            provider,
+            root: root.to_path_buf(),
+            session,
+            messages: Vec::new(),
+            bridge,
+            permissions: PermissionEngine::new(config),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.to_path_buf()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn format_panes_lists_focused_and_other_panes() {
+        let value = json!({
+            "focused": 3,
+            "panes": [
+                {"pane": 3, "tab": 0, "focused": true, "title": "pwsh", "cwd": "C:\\Work"},
+                {"pane": 4, "tab": 1, "focused": false, "title": null, "cwd": null}
+            ]
+        });
+        assert_eq!(
+            format_panes(&value),
+            "* 3  tab 0  pwsh  C:\\Work\n  4  tab 1"
+        );
+        assert_eq!(format_panes(&json!({"panes": []})), "no panes");
+    }
+
+    fn recording_bridge(calls: Arc<Mutex<Vec<(String, Value)>>>) -> Bridge {
+        let log = calls.clone();
+        let mut bridge = Bridge::fake(move |method, params| {
+            log.lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            Ok(match method {
+                "workspace.list" => json!({
+                    "focused": 3,
+                    "active_tab": 0,
+                    "panes": [
+                        {"pane": 3, "tab": 0, "focused": true, "title": "pwsh", "cwd": "C:\\Work"},
+                        {"pane": 4, "tab": 0, "focused": false, "title": null, "cwd": "C:\\Other"}
+                    ]
+                }),
+                "workspace.open" => json!({"pane": 9}),
+                "workspace.focus" => json!({"pane": params["pane"]}),
+                "pane.type" => json!({"pane": 3}),
+                _ => Value::Null,
+            })
+        });
+        bridge.linked = Some(3);
+        bridge
+    }
+
+    fn workspace_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tking-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::create_dir_all(root.join("my folder")).unwrap();
+        root
+    }
+
+    #[test]
+    fn open_command_resolves_paths_relative_to_root() {
+        let root = workspace_root("workspace-open");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = test_agent(&root, Some(recording_bridge(calls.clone())));
+        let mut tui = Tui::new();
+        let src = root.join("src").to_string_lossy().into_owned();
+        let folder = root.join("my folder").to_string_lossy().into_owned();
+
+        assert!(agent.handle_slash("/open src", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            ("workspace.open".to_owned(), json!({"cwd": src}))
+        );
+
+        assert!(agent.handle_slash("/open src/main.rs", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[1],
+            ("workspace.open".to_owned(), json!({"cwd": src}))
+        );
+
+        assert!(agent.handle_slash("/open \"my folder\"", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[2],
+            ("workspace.open".to_owned(), json!({"cwd": folder}))
+        );
+
+        assert!(agent.handle_slash(&format!("/open {folder}"), &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[3],
+            ("workspace.open".to_owned(), json!({"cwd": folder}))
+        );
+
+        let count = calls.lock().unwrap().len();
+        assert!(agent.handle_slash("/open missing", &mut tui));
+        assert!(agent.handle_slash("/open", &mut tui));
+        assert_eq!(calls.lock().unwrap().len(), count);
+
+        assert_eq!(
+            agent.open_in_tking(Some("src/main.rs")).unwrap(),
+            format!(
+                "opened pane 9 at {src} for {}",
+                root.join("src/main.rs").display()
+            )
+        );
+        assert_eq!(
+            agent.open_in_tking(Some("src")).unwrap(),
+            format!("opened pane 9 at {src}")
+        );
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn panes_and_focus_commands_call_the_bridge() {
+        let root = workspace_root("workspace-panes");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = test_agent(&root, Some(recording_bridge(calls.clone())));
+        let mut tui = Tui::new();
+
+        assert!(agent.handle_slash("/panes", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            ("workspace.list".to_owned(), json!({}))
+        );
+        assert_eq!(
+            agent.list_tking_panes().unwrap(),
+            "* 3  tab 0  pwsh  C:\\Work\n  4  tab 0  C:\\Other"
+        );
+        assert_eq!(
+            calls.lock().unwrap()[1],
+            ("workspace.list".to_owned(), json!({}))
+        );
+
+        assert!(agent.handle_slash("/focus 4", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[2],
+            ("workspace.focus".to_owned(), json!({"pane": 4}))
+        );
+
+        let count = calls.lock().unwrap().len();
+        assert!(agent.handle_slash("/focus nope", &mut tui));
+        assert!(agent.handle_slash("/focus", &mut tui));
+        assert_eq!(calls.lock().unwrap().len(), count);
+
+        assert_eq!(agent.focus_tking_pane(Some("4")).unwrap(), "focused pane 4");
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn type_command_types_into_the_linked_pane() {
+        let root = workspace_root("workspace-type");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = test_agent(&root, Some(recording_bridge(calls.clone())));
+        let mut tui = Tui::new();
+
+        assert!(agent.handle_slash("/type echo hello world", &mut tui));
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            (
+                "pane.type".to_owned(),
+                json!({"text": "echo hello world", "pane": 3})
+            )
+        );
+        assert_eq!(
+            agent.type_in_tking_pane(Some("hi")).unwrap(),
+            "typed into pane 3"
+        );
+        assert_eq!(
+            agent.type_in_tking_pane(None).unwrap_err(),
+            "usage: /type <text>"
+        );
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tking_commands_report_a_missing_bridge() {
+        let root = workspace_root("nobridge");
+        let mut agent = test_agent(&root, None);
+        let mut tui = Tui::new();
+        assert!(agent.handle_slash("/panes", &mut tui));
+        assert!(
+            agent
+                .list_tking_panes()
+                .unwrap_err()
+                .contains("no tking bridge")
+        );
+        assert!(
+            agent
+                .open_in_tking(Some("src"))
+                .unwrap_err()
+                .contains("no tking bridge")
+        );
+        assert!(
+            agent
+                .open_in_tking(Some("missing"))
+                .unwrap_err()
+                .contains("no such path")
+        );
+        assert_eq!(
+            agent.open_in_tking(None).unwrap_err(),
+            "usage: /open <path>"
+        );
+        assert!(
+            agent
+                .focus_tking_pane(Some("3"))
+                .unwrap_err()
+                .contains("no tking bridge")
+        );
+        assert_eq!(
+            agent.focus_tking_pane(Some("abc")).unwrap_err(),
+            "invalid pane id `abc`"
+        );
+        assert_eq!(
+            agent.focus_tking_pane(None).unwrap_err(),
+            "usage: /focus <pane id>"
+        );
+        assert!(
+            agent
+                .type_in_tking_pane(Some("x"))
+                .unwrap_err()
+                .contains("no tking bridge")
+        );
+        assert_eq!(
+            agent.type_in_tking_pane(None).unwrap_err(),
+            "usage: /type <text>"
+        );
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 

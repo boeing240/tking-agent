@@ -170,6 +170,51 @@ impl Bridge {
         self.request("pane.run", params)
     }
 
+    pub fn pane_type(&mut self, text: &str) -> Result<u64, String> {
+        if !self.has_permission("terminal.input") {
+            return Err("terminal.input permission not granted".to_owned());
+        }
+        let mut params = json!({"text": text});
+        if let Some(linked) = self.linked {
+            params["pane"] = json!(linked);
+        }
+        let result = self.request("pane.type", params)?;
+        result["pane"]
+            .as_u64()
+            .ok_or_else(|| "pane.type returned no pane".to_owned())
+    }
+
+    pub fn workspace_list(&mut self) -> Result<Value, String> {
+        if !self.has_permission("workspace") {
+            return Err("workspace permission not granted".to_owned());
+        }
+        self.request("workspace.list", json!({}))
+    }
+
+    pub fn workspace_open(&mut self, cwd: Option<&str>) -> Result<u64, String> {
+        if !self.has_permission("workspace") {
+            return Err("workspace permission not granted".to_owned());
+        }
+        let params = match cwd {
+            Some(cwd) => json!({"cwd": cwd}),
+            None => json!({}),
+        };
+        let result = self.request("workspace.open", params)?;
+        result["pane"]
+            .as_u64()
+            .ok_or_else(|| "workspace.open returned no pane".to_owned())
+    }
+
+    pub fn workspace_focus(&mut self, pane: u64) -> Result<u64, String> {
+        if !self.has_permission("workspace") {
+            return Err("workspace permission not granted".to_owned());
+        }
+        let result = self.request("workspace.focus", json!({"pane": pane}))?;
+        result["pane"]
+            .as_u64()
+            .ok_or_else(|| "workspace.focus returned no pane".to_owned())
+    }
+
     pub fn dialog_confirm(&mut self, title: &str, message: &str) -> Result<bool, String> {
         if !self.has_permission("dialogs") {
             return Err("dialog permission not granted".to_owned());
@@ -210,6 +255,36 @@ fn choose_index(value: &Value) -> Option<usize> {
     value["index"]
         .as_u64()
         .and_then(|index| usize::try_from(index).ok())
+}
+
+#[cfg(test)]
+impl Bridge {
+    pub(crate) fn fake(
+        handler: impl Fn(&str, &Value) -> Result<Value, String> + Send + 'static,
+    ) -> Bridge {
+        let (jobs, receiver) = channel::<Job>();
+        let (_events_tx, events) = channel();
+        thread::spawn(move || {
+            while let Ok(job) = receiver.recv() {
+                let value: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
+                let method = value["method"].as_str().unwrap_or_default();
+                let outcome = handler(method, &value["params"]);
+                let _ = job.done.send(outcome);
+            }
+        });
+        Bridge {
+            jobs,
+            events,
+            next_id: 0,
+            surface_id: String::new(),
+            surface_title: String::new(),
+            pane: 0,
+            linked: None,
+            permissions: vec!["workspace".to_owned(), "terminal.input".to_owned()],
+            theme: HashMap::new(),
+            theme_changed: false,
+        }
+    }
 }
 
 fn io_loop(file: File, jobs: Receiver<Job>, events: Sender<Value>) {
@@ -271,6 +346,100 @@ pub fn summarize_result(value: &Value, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn workspace_and_pane_wrappers_call_the_bridge_methods() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let mut bridge = Bridge::fake(move |method, params| {
+            log.lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            Ok(match method {
+                "workspace.list" => json!({"focused": 2, "active_tab": 0, "panes": []}),
+                "workspace.open" => json!({"pane": 5}),
+                "workspace.focus" => json!({"pane": params["pane"]}),
+                "pane.type" => json!({"pane": 2}),
+                _ => Value::Null,
+            })
+        });
+        bridge.linked = Some(1);
+        let list = bridge.workspace_list().unwrap();
+        assert_eq!(list["focused"], 2);
+        assert_eq!(bridge.workspace_open(Some("C:\\Work")).unwrap(), 5);
+        assert_eq!(bridge.workspace_open(None).unwrap(), 5);
+        assert_eq!(bridge.workspace_focus(7).unwrap(), 7);
+        assert_eq!(bridge.pane_type("cargo test").unwrap(), 2);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0], ("workspace.list".to_owned(), json!({})));
+        assert_eq!(
+            calls[1],
+            ("workspace.open".to_owned(), json!({"cwd": "C:\\Work"}))
+        );
+        assert_eq!(calls[2], ("workspace.open".to_owned(), json!({})));
+        assert_eq!(calls[3], ("workspace.focus".to_owned(), json!({"pane": 7})));
+        assert_eq!(
+            calls[4],
+            (
+                "pane.type".to_owned(),
+                json!({"text": "cargo test", "pane": 1})
+            )
+        );
+    }
+
+    #[test]
+    fn workspace_wrappers_reject_replies_without_a_pane() {
+        let mut bridge = Bridge::fake(|_, _| Ok(json!({})));
+        assert!(
+            bridge
+                .workspace_open(None)
+                .unwrap_err()
+                .contains("workspace.open returned no pane")
+        );
+        assert!(
+            bridge
+                .workspace_focus(1)
+                .unwrap_err()
+                .contains("workspace.focus returned no pane")
+        );
+        assert!(
+            bridge
+                .pane_type("x")
+                .unwrap_err()
+                .contains("pane.type returned no pane")
+        );
+    }
+
+    #[test]
+    fn workspace_and_pane_wrappers_check_permissions() {
+        let mut bridge = Bridge::fake(|_, _| Ok(json!({})));
+        bridge.permissions.clear();
+        assert!(
+            bridge
+                .workspace_list()
+                .unwrap_err()
+                .contains("workspace permission")
+        );
+        assert!(
+            bridge
+                .workspace_open(None)
+                .unwrap_err()
+                .contains("workspace permission")
+        );
+        assert!(
+            bridge
+                .workspace_focus(1)
+                .unwrap_err()
+                .contains("workspace permission")
+        );
+        assert!(
+            bridge
+                .pane_type("x")
+                .unwrap_err()
+                .contains("terminal.input permission")
+        );
+    }
 
     #[test]
     fn choose_index_reads_the_reply_and_treats_null_as_cancel() {

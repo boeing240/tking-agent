@@ -5,6 +5,10 @@ pub enum SlashCommand {
     Resume(Option<String>),
     Fork(Option<String>),
     Attach,
+    Open(Option<String>),
+    Panes,
+    Focus(Option<String>),
+    Type(Option<String>),
     Plan,
     Remember(String),
     Todos,
@@ -50,6 +54,30 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "attach",
         args: "",
         description: "re-read the linked pane context",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "open",
+        args: "<path>",
+        description: "open a path in a new tking pane",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "panes",
+        args: "",
+        description: "list tking panes",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "focus",
+        args: "<id>",
+        description: "focus a tking pane",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "type",
+        args: "<text>",
+        description: "type text into the linked pane",
         group: "Workspace",
     },
     CommandInfo {
@@ -102,6 +130,10 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "resume" => SlashCommand::Resume(argument),
         "fork" => SlashCommand::Fork(argument),
         "attach" => SlashCommand::Attach,
+        "open" => SlashCommand::Open(argument),
+        "panes" => SlashCommand::Panes,
+        "focus" => SlashCommand::Focus(argument),
+        "type" => SlashCommand::Type(argument),
         "plan" => SlashCommand::Plan,
         "remember" => SlashCommand::Remember(argument.unwrap_or_default()),
         "todos" => SlashCommand::Todos,
@@ -159,6 +191,19 @@ mod tests {
             Some(SlashCommand::Remember("hello world".to_owned()))
         );
         assert_eq!(parse("/todos"), Some(SlashCommand::Todos));
+        assert_eq!(
+            parse("/open src/lib.rs"),
+            Some(SlashCommand::Open(Some("src/lib.rs".to_owned())))
+        );
+        assert_eq!(parse("/panes"), Some(SlashCommand::Panes));
+        assert_eq!(
+            parse("/focus 3"),
+            Some(SlashCommand::Focus(Some("3".to_owned())))
+        );
+        assert_eq!(
+            parse("/type echo hello world"),
+            Some(SlashCommand::Type(Some("echo hello world".to_owned())))
+        );
         assert_eq!(parse("plain text"), None);
         assert_eq!(
             parse("/what"),

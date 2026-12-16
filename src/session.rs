@@ -37,6 +37,10 @@ pub struct Session {
 
 impl Session {
     pub fn new(root: &Path) -> Result<Session, String> {
+        Session::create(root, None)
+    }
+
+    fn create(root: &Path, avoid: Option<&str>) -> Result<Session, String> {
         let dir = sessions_dir(root);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -44,19 +48,23 @@ impl Session {
             .as_millis() as u64;
         fs::create_dir_all(&dir)
             .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-        let id = next_free_id(&dir, now).to_string();
+        let id = next_free_id(&dir, now, avoid).to_string();
         Ok(Session { dir, id })
     }
 
     pub fn fork(root: &Path, source_id: &str) -> Result<(Session, Vec<Message>), String> {
         let source = Session::open(root, source_id)?;
         let messages = source.load()?;
-        let forked = Session::from_messages(root, &messages)?;
+        let forked = Session::from_messages(root, &messages, source_id)?;
         Ok((forked, messages))
     }
 
-    pub fn from_messages(root: &Path, messages: &[Message]) -> Result<Session, String> {
-        let forked = Session::new(root)?;
+    pub fn from_messages(
+        root: &Path,
+        messages: &[Message],
+        avoid: &str,
+    ) -> Result<Session, String> {
+        let forked = Session::create(root, Some(avoid))?;
         if !messages.is_empty() {
             forked.rewrite(messages)?;
         }
@@ -175,12 +183,15 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && !id.contains(['/', '\\', ':']) && !id.contains("..")
 }
 
-fn next_free_id(dir: &Path, start: u64) -> u64 {
+fn next_free_id(dir: &Path, start: u64, avoid: Option<&str>) -> u64 {
     let mut id = start;
-    while dir.join(format!("{id}.jsonl")).exists() {
+    loop {
+        let text = id.to_string();
+        if avoid != Some(text.as_str()) && !dir.join(format!("{text}.jsonl")).exists() {
+            return id;
+        }
         id += 1;
     }
-    id
 }
 
 fn read_sessions(root: &Path) -> Vec<(SessionInfo, Vec<Message>)> {
@@ -303,6 +314,7 @@ mod tests {
             std::env::temp_dir().join(format!("tking-agent-session-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(crate::config::sessions_dir(&dir));
         dir
     }
 
@@ -416,8 +428,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("100.jsonl"), "").unwrap();
         fs::write(dir.join("101.jsonl"), "").unwrap();
-        assert_eq!(next_free_id(&dir, 100), 102);
-        assert_eq!(next_free_id(&dir, 99), 99);
+        assert_eq!(next_free_id(&dir, 100, None), 102);
+        assert_eq!(next_free_id(&dir, 99, None), 99);
+        assert_eq!(next_free_id(&dir, 99, Some("99")), 102);
+        assert_eq!(next_free_id(&dir, 102, Some("102")), 103);
         let _ = fs::remove_dir_all(&root);
     }
 
