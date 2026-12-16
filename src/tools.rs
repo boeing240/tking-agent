@@ -38,11 +38,54 @@ impl ToolOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Done,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "TodoItemRaw")]
 pub struct TodoItem {
     pub text: String,
+    pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+impl TodoItem {
+    pub fn is_done(&self) -> bool {
+        self.status == TodoStatus::Done
+    }
+}
+
+#[derive(Deserialize)]
+struct TodoItemRaw {
+    text: String,
     #[serde(default)]
-    pub done: bool,
+    status: Option<TodoStatus>,
+    #[serde(default)]
+    done: Option<bool>,
+    #[serde(default)]
+    phase: Option<String>,
+}
+
+impl From<TodoItemRaw> for TodoItem {
+    fn from(raw: TodoItemRaw) -> TodoItem {
+        let status = match raw.status {
+            Some(status) => status,
+            None if raw.done == Some(true) => TodoStatus::Done,
+            None => TodoStatus::Pending,
+        };
+        TodoItem {
+            text: raw.text,
+            status,
+            phase: raw.phase,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -916,42 +959,161 @@ fn tail_chars(text: &str, limit: usize) -> String {
     format!("…{tail}")
 }
 
+fn parse_todo_status(value: Option<&Value>) -> Result<Option<TodoStatus>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.as_str() {
+            "pending" => Ok(Some(TodoStatus::Pending)),
+            "in_progress" => Ok(Some(TodoStatus::InProgress)),
+            "done" => Ok(Some(TodoStatus::Done)),
+            other => Err(format!(
+                "unknown todo status `{other}` (use pending, in_progress or done)"
+            )),
+        },
+        Some(_) => Err("todo `status` must be a string".to_owned()),
+    }
+}
+
+fn parse_todo_item(item: &Value, phase: Option<&str>) -> Result<TodoItem, String> {
+    if let Some(text) = item.as_str() {
+        return Ok(TodoItem {
+            text: text.to_owned(),
+            status: TodoStatus::Pending,
+            phase: phase.map(str::to_owned),
+        });
+    }
+    let object = item
+        .as_object()
+        .ok_or_else(|| "todo item needs `text`".to_owned())?;
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "todo item needs `text`".to_owned())?;
+    let status = match parse_todo_status(object.get("status"))? {
+        Some(status) => status,
+        None if object.get("done").and_then(Value::as_bool) == Some(true) => TodoStatus::Done,
+        None => TodoStatus::Pending,
+    };
+    let phase = object
+        .get("phase")
+        .and_then(Value::as_str)
+        .or(phase)
+        .map(str::to_owned);
+    Ok(TodoItem {
+        text: text.to_owned(),
+        status,
+        phase,
+    })
+}
+
 fn tool_todo(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
-    let items = args
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "missing array argument `items`".to_owned())?;
-    let mut list = Vec::new();
-    for item in items {
-        if let Some(text) = item.as_str() {
-            list.push(TodoItem {
-                text: text.to_owned(),
-                done: false,
-            });
-        } else if let Some(object) = item.as_object() {
+    if let Some(phases) = args.get("phases") {
+        let phases = phases
+            .as_array()
+            .ok_or_else(|| "`phases` must be an array".to_owned())?;
+        let mut list = Vec::new();
+        for phase in phases {
+            let object = phase
+                .as_object()
+                .ok_or_else(|| "todo phase needs `name` and `items`".to_owned())?;
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "todo phase needs `name`".to_owned())?;
+            let items = object
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "todo phase needs `items`".to_owned())?;
+            for item in items {
+                list.push(parse_todo_item(item, Some(name))?);
+            }
+        }
+        *ctx.todos = list;
+        return Ok(render_todos(ctx.todos));
+    }
+    if let Some(items) = args.get("items") {
+        let items = items
+            .as_array()
+            .ok_or_else(|| "missing array argument `items`".to_owned())?;
+        let mut list = Vec::new();
+        for item in items {
+            list.push(parse_todo_item(item, None)?);
+        }
+        *ctx.todos = list;
+        return Ok(render_todos(ctx.todos));
+    }
+    if let Some(updates) = args.get("updates") {
+        let updates = updates
+            .as_array()
+            .ok_or_else(|| "`updates` must be an array".to_owned())?;
+        let mut changes = Vec::new();
+        let mut missing = Vec::new();
+        for update in updates {
+            let object = update
+                .as_object()
+                .ok_or_else(|| "todo update needs `text` and `status`".to_owned())?;
             let text = object
                 .get("text")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "todo item needs `text`".to_owned())?;
-            list.push(TodoItem {
-                text: text.to_owned(),
-                done: object.get("done").and_then(Value::as_bool).unwrap_or(false),
-            });
+                .ok_or_else(|| "todo update needs `text`".to_owned())?;
+            let status = parse_todo_status(object.get("status"))?
+                .ok_or_else(|| "todo update needs `status`".to_owned())?;
+            let Some(index) = ctx
+                .todos
+                .iter()
+                .position(|item| item.text.trim() == text.trim())
+            else {
+                missing.push(text.to_owned());
+                continue;
+            };
+            changes.push((index, status));
         }
+        if !missing.is_empty() {
+            return Err(format!("unknown todo item: {}", missing.join(", ")));
+        }
+        for (index, status) in changes {
+            ctx.todos[index].status = status;
+        }
+        return Ok(render_todos(ctx.todos));
     }
-    *ctx.todos = list;
-    Ok(render_todos(ctx.todos))
+    Err("missing `phases`, `items` or `updates`".to_owned())
 }
 
 pub fn render_todos(todos: &[TodoItem]) -> String {
     if todos.is_empty() {
         return "(no todos)".to_owned();
     }
-    todos
-        .iter()
-        .map(|item| format!("[{}] {}", if item.done { "x" } else { " " }, item.text))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::new();
+    for item in todos.iter().filter(|item| item.phase.is_none()) {
+        lines.push(render_todo_line(item, 0));
+    }
+    let mut phases: Vec<&str> = Vec::new();
+    for item in todos {
+        if let Some(phase) = &item.phase
+            && !phases.contains(&phase.as_str())
+        {
+            phases.push(phase);
+        }
+    }
+    for phase in phases {
+        lines.push(format!("## {phase}"));
+        for item in todos
+            .iter()
+            .filter(|item| item.phase.as_deref() == Some(phase))
+        {
+            lines.push(render_todo_line(item, 2));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_todo_line(item: &TodoItem, indent: usize) -> String {
+    let mark = match item.status {
+        TodoStatus::Pending => " ",
+        TodoStatus::InProgress => "~",
+        TodoStatus::Done => "x",
+    };
+    format!("{}[{mark}] {}", " ".repeat(indent), item.text)
 }
 
 fn tool_skill(args: &Value) -> Result<String, String> {
@@ -1096,23 +1258,57 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Replace the session todo list.".to_owned(),
+            description: "Maintain the session todo list: `phases: [{name, items}]` or `items` replaces the list; `updates: [{text, status}]` changes item statuses in place (pending, in_progress, done).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "phases": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "text": {"type": "string"},
+                                            "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
+                                            "done": {"type": "boolean"}
+                                        },
+                                        "required": ["text"]
+                                    }
+                                }
+                            },
+                            "required": ["name", "items"]
+                        }
+                    },
                     "items": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "text": {"type": "string"},
-                                "done": {"type": "boolean"}
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
+                                "done": {"type": "boolean"},
+                                "phase": {"type": "string"}
                             },
                             "required": ["text"]
                         }
+                    },
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}
+                            },
+                            "required": ["text", "status"]
+                        }
                     }
-                },
-                "required": ["items"]
+                }
             }),
         },
         ToolSpec {
@@ -1443,6 +1639,79 @@ mod tests {
         assert_eq!(todos.len(), 2);
         let _ = fs::remove_dir_all(memory::dir_for(&root, memory::Scope::Project));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn todo_phases_group_and_updates_patch_statuses() {
+        let root = temp_root("todo-phases");
+        let config = Config::default();
+        let mut todos = Vec::new();
+        let mut background = BackgroundTasks::default();
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
+        let listed = execute(
+            "todo",
+            &json!({
+                "phases": [
+                    {"name": "Plan", "items": ["read code", {"text": "design", "status": "done"}]},
+                    {"name": "Build", "items": [{"text": "write", "status": "in_progress"}, {"text": "test"}]}
+                ]
+            }),
+            &mut ctx,
+        );
+        assert!(!listed.is_error, "{}", listed.content);
+        assert_eq!(
+            listed.content,
+            "## Plan\n  [ ] read code\n  [x] design\n## Build\n  [~] write\n  [ ] test"
+        );
+        assert_eq!(ctx.todos.len(), 4);
+        assert_eq!(ctx.todos[0].phase.as_deref(), Some("Plan"));
+        assert_eq!(ctx.todos[2].status, TodoStatus::InProgress);
+
+        let updated = execute(
+            "todo",
+            &json!({"updates": [
+                {"text": "read code", "status": "done"},
+                {"text": "test", "status": "in_progress"}
+            ]}),
+            &mut ctx,
+        );
+        assert!(!updated.is_error, "{}", updated.content);
+        assert_eq!(ctx.todos.len(), 4);
+        assert_eq!(ctx.todos[0].status, TodoStatus::Done);
+        assert_eq!(ctx.todos[3].status, TodoStatus::InProgress);
+        assert!(
+            updated
+                .content
+                .contains("## Build\n  [~] write\n  [~] test")
+        );
+
+        let missing = execute(
+            "todo",
+            &json!({"updates": [{"text": "nope", "status": "done"}]}),
+            &mut ctx,
+        );
+        assert!(missing.is_error);
+        assert!(missing.content.contains("unknown todo item: nope"));
+        assert_eq!(ctx.todos[2].status, TodoStatus::InProgress);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn todo_items_read_the_legacy_done_format() {
+        let old: TodoItem = serde_json::from_str(r#"{"text":"legacy","done":true}"#).unwrap();
+        assert_eq!(old.status, TodoStatus::Done);
+        assert_eq!(old.phase, None);
+        let open: TodoItem = serde_json::from_str(r#"{"text":"open","done":false}"#).unwrap();
+        assert_eq!(open.status, TodoStatus::Pending);
+        let phased: TodoItem =
+            serde_json::from_str(r#"{"text":"ship","status":"in_progress","phase":"0.4.0"}"#)
+                .unwrap();
+        assert_eq!(phased.status, TodoStatus::InProgress);
+        assert_eq!(phased.phase.as_deref(), Some("0.4.0"));
+        let json = serde_json::to_string(&phased).unwrap();
+        assert!(json.contains("\"status\":\"in_progress\""), "{json}");
+        assert!(!json.contains("\"done\""), "{json}");
     }
 
     #[test]

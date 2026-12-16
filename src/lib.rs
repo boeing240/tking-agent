@@ -34,7 +34,9 @@ use crate::permission::PermissionEngine;
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::session::Session;
 use crate::slash::SlashCommand;
-use crate::tools::{BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
+use crate::tools::{
+    BackgroundTasks, PersistentShell, TodoItem, TodoStatus, ToolContext, ToolOutcome,
+};
 use crate::tui::{InputAction, Tui};
 use crate::usage::{Usage, estimate_tokens};
 
@@ -312,13 +314,8 @@ impl Agent {
                 .unwrap_or_else(|| cwd.to_owned());
             parts.push(name);
         }
-        if !self.todos.is_empty() {
-            let done = self.todos.iter().filter(|item| item.done).count();
-            let mut label = format!("todo {done}/{}", self.todos.len());
-            if let Some(current) = self.todos.iter().find(|item| !item.done) {
-                label.push_str(&format!(": {}", truncate_chars(current.text.trim(), 24)));
-            }
-            parts.push(label);
+        if let Some(badge) = todo_badge(&self.todos) {
+            parts.push(badge);
         }
         let running = self.background.running_count();
         if running > 0 {
@@ -1103,6 +1100,7 @@ impl Agent {
             "You are the Agent extension inside the tking terminal, working in {}.\n\
              Use the available tools to inspect and change the workspace. Prefer read, glob and grep before editing.\n\
              shell: visible=true runs the command in the linked tking pane where the user sees it; background=true starts a long job; default captures output.\n\
+             todo: keep a phase plan (phases: [{{name, items}}], each item {{text, status: pending|in_progress|done}}); use updates to change statuses without rewriting the list.\n\
              Keep replies concise and actionable.\n",
             self.root.display()
         );
@@ -1134,6 +1132,33 @@ impl Agent {
         ));
         prompt
     }
+}
+
+pub fn todo_badge(todos: &[TodoItem]) -> Option<String> {
+    if todos.is_empty() {
+        return None;
+    }
+    let done = todos.iter().filter(|item| item.is_done()).count();
+    let mut label = format!("todo {done}/{}", todos.len());
+    let current = todos
+        .iter()
+        .find(|item| item.status == TodoStatus::InProgress)
+        .or_else(|| todos.iter().find(|item| !item.is_done()));
+    if let Some(current) = current {
+        let text = truncate_chars(current.text.trim(), 24);
+        match current
+            .phase
+            .as_deref()
+            .map(str::trim)
+            .filter(|phase| !phase.is_empty())
+        {
+            Some(phase) => {
+                label.push_str(&format!(": {} · {text}", truncate_chars(phase, 16)));
+            }
+            None => label.push_str(&format!(": {text}")),
+        }
+    }
+    Some(label)
 }
 
 pub fn is_read_only(name: &str) -> bool {
@@ -1478,5 +1503,45 @@ mod tests {
         let summary = summarize_messages(&messages[..16]);
         assert!(summary.starts_with("Summary of earlier conversation:"));
         assert!(summary.chars().count() <= 4001);
+    }
+
+    #[test]
+    fn todo_badge_shows_current_phase_and_unfinished_item() {
+        let mut todos = vec![
+            TodoItem {
+                text: "read code".to_owned(),
+                status: TodoStatus::Done,
+                phase: Some("Plan".to_owned()),
+            },
+            TodoItem {
+                text: "design".to_owned(),
+                status: TodoStatus::InProgress,
+                phase: Some("Plan".to_owned()),
+            },
+            TodoItem {
+                text: "write tests".to_owned(),
+                status: TodoStatus::Pending,
+                phase: Some("Build".to_owned()),
+            },
+        ];
+        assert_eq!(
+            todo_badge(&todos).as_deref(),
+            Some("todo 1/3: Plan · design")
+        );
+
+        todos[1].status = TodoStatus::Done;
+        assert_eq!(
+            todo_badge(&todos).as_deref(),
+            Some("todo 2/3: Build · write tests")
+        );
+
+        todos.push(TodoItem {
+            text: "flat item".to_owned(),
+            status: TodoStatus::Pending,
+            phase: None,
+        });
+        todos[2].status = TodoStatus::Done;
+        assert_eq!(todo_badge(&todos).as_deref(), Some("todo 3/4: flat item"));
+        assert_eq!(todo_badge(&[]), None);
     }
 }

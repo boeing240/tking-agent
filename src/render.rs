@@ -201,10 +201,21 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
                 one_line(description, 80)
             }
         }
-        "todo" => format!(
-            "{} items",
-            value["items"].as_array().map(Vec::len).unwrap_or(0)
-        ),
+        "todo" => {
+            if let Some(phases) = value["phases"].as_array() {
+                let items: usize = phases
+                    .iter()
+                    .map(|phase| phase["items"].as_array().map(Vec::len).unwrap_or(0))
+                    .sum();
+                format!("{} phases · {items} items", phases.len())
+            } else if let Some(items) = value["items"].as_array() {
+                format!("{} items", items.len())
+            } else if let Some(updates) = value["updates"].as_array() {
+                format!("update {}", updates.len())
+            } else {
+                "update".to_owned()
+            }
+        }
         "memory" => format!("{} {}", get("action"), get("name"))
             .trim()
             .to_owned(),
@@ -375,6 +386,17 @@ mod tests {
         assert_eq!(
             tool_call_line("ask_user", r#"{"question":"Which file?"}"#),
             ("ask_user".to_owned(), "Which file?".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "todo",
+                r#"{"phases":[{"name":"Plan","items":["a","b"]},{"name":"Build","items":["c"]}]}"#
+            ),
+            ("todo".to_owned(), "2 phases · 3 items".to_owned())
+        );
+        assert_eq!(
+            tool_call_line("todo", r#"{"updates":[{"text":"a","status":"done"}]}"#),
+            ("todo".to_owned(), "update 1".to_owned())
         );
     }
 
