@@ -11,6 +11,7 @@ use crate::cancel;
 use crate::config::{Config, Policy};
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::tools::{self, BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
+use crate::worktree::Worktree;
 
 pub const DEFAULT_STEPS: usize = 8;
 pub const MAX_STEPS: usize = 32;
@@ -318,6 +319,7 @@ pub fn spawn_background(
     config: Config,
     root: PathBuf,
     max_steps: usize,
+    worktree: Option<Worktree>,
 ) -> BackgroundAgent {
     let shared = Arc::new(Mutex::new(AgentShared {
         status: AgentStatus::Running,
@@ -330,6 +332,10 @@ pub fn spawn_background(
     let worker_shared = Arc::clone(&shared);
     let worker_cancel = Arc::clone(&cancel);
     thread::spawn(move || {
+        let mut root = root;
+        let mut worktree = worktree;
+        let repo = worktree.as_ref().map(|wt| wt.repo.clone());
+        let mut keep_branch = false;
         let mut state = WorkerState::new(&root);
         let mut next_prompt = Some(prompt);
         loop {
@@ -354,6 +360,30 @@ pub fn spawn_background(
                 mark_cancelled(&worker_shared);
                 break;
             }
+            if worktree.is_none()
+                && let Some(repo) = repo.as_deref()
+            {
+                match Worktree::create_in(repo) {
+                    Ok(wt) => {
+                        root = wt.path.clone();
+                        state.shell.set_root(root.clone());
+                        worktree = Some(wt);
+                    }
+                    Err(err) => {
+                        fail_worker(&worker_shared, &format!("cannot recreate worktree: {err}"));
+                        continue;
+                    }
+                }
+            }
+            if let Some(wt) = worktree.as_mut()
+                && !wt.is_attached()
+            {
+                if let Err(err) = wt.reattach() {
+                    fail_worker(&worker_shared, &format!("cannot restore worktree: {err}"));
+                    continue;
+                }
+                state.shell.set_root(wt.path.clone());
+            }
             state.messages.push(Message::user(user_text));
             let progress = {
                 let shared = Arc::clone(&worker_shared);
@@ -375,6 +405,30 @@ pub fn spawn_background(
             }
             match result {
                 Ok(_) => {
+                    if let Some(wt) = worktree.as_mut() {
+                        state.shell.reset();
+                        state.background.kill_all();
+                        match wt.commit() {
+                            Ok(report) => {
+                                keep_branch = true;
+                                append_output(&worker_shared, &format!("\n{}\n", report.render()));
+                                if let Err(err) = wt.detach(true) {
+                                    append_output(
+                                        &worker_shared,
+                                        &format!("[worktree cleanup failed: {err}]\n"),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "worktree commit failed: {err} (worktree kept at {})",
+                                    wt.path.display()
+                                );
+                                fail_worker(&worker_shared, &msg);
+                                continue;
+                            }
+                        }
+                    }
                     let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
                     if guard.status == AgentStatus::Cancelled {
                         drop(guard);
@@ -388,6 +442,24 @@ pub fn spawn_background(
                     break;
                 }
                 Err(err) => {
+                    if let Some(wt) = worktree.as_mut() {
+                        state.shell.reset();
+                        state.background.kill_all();
+                        let cleaned = wt.detach(keep_branch);
+                        if let Err(clean_err) = &cleaned {
+                            append_output(
+                                &worker_shared,
+                                &format!("[worktree cleanup failed: {clean_err}]\n"),
+                            );
+                        } else if keep_branch {
+                            append_output(
+                                &worker_shared,
+                                "[worktree removed; uncommitted changes from the failed turn were discarded]\n",
+                            );
+                        } else {
+                            worktree = None;
+                        }
+                    }
                     append_output(&worker_shared, &format!("error: {err}\n"));
                     let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
                     if guard.status == AgentStatus::Cancelled {
@@ -400,12 +472,32 @@ pub fn spawn_background(
                 }
             }
         }
+        if let Some(mut wt) = worktree.take() {
+            state.shell.reset();
+            state.background.kill_all();
+            if let Err(err) = wt.detach(keep_branch) {
+                append_output(
+                    &worker_shared,
+                    &format!("[worktree cleanup failed: {err}]\n"),
+                );
+            }
+        }
     });
     BackgroundAgent {
         shared,
         input,
         cancel,
     }
+}
+
+fn fail_worker(shared: &Arc<Mutex<AgentShared>>, err: &str) {
+    append_output(shared, &format!("error: {err}\n"));
+    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.status == AgentStatus::Cancelled {
+        return;
+    }
+    guard.status = AgentStatus::Failed(err.to_owned());
+    guard.event = Some(format!("failed: {err}"));
 }
 
 fn mark_cancelled(shared: &Arc<Mutex<AgentShared>>) {
@@ -639,6 +731,7 @@ mod tests {
             Config::default(),
             root.clone(),
             DEFAULT_STEPS,
+            None,
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -668,6 +761,7 @@ mod tests {
             Config::default(),
             root.clone(),
             DEFAULT_STEPS,
+            None,
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -738,6 +832,7 @@ mod tests {
             Config::default(),
             root.clone(),
             DEFAULT_STEPS,
+            None,
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -787,6 +882,7 @@ mod tests {
             Config::default(),
             root.clone(),
             DEFAULT_STEPS,
+            None,
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -820,6 +916,7 @@ mod tests {
             Config::default(),
             root.clone(),
             DEFAULT_STEPS,
+            None,
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -848,5 +945,232 @@ mod tests {
         );
         assert!(background.agent_cancel(id).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    }
+
+    fn git_repo(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-subagent-git-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(git_out(&root, &["init", "-q"]).status.success());
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        assert!(git_out(&root, &["add", "-A"]).status.success());
+        assert!(
+            git_out(
+                &root,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ]
+            )
+            .status
+            .success()
+        );
+        root
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        git_out(
+            repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .status
+        .success()
+    }
+
+    #[test]
+    fn background_isolated_subagent_uses_worktree_and_reopens_branch_on_follow_up() {
+        let repo = git_repo("bg");
+        let wt = Worktree::create(&repo).unwrap();
+        let wt_path = wt.path.clone();
+        let branch = wt.branch.clone();
+        let (provider, _handle) = scripted(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "c1".to_owned(),
+                    name: "write".to_owned(),
+                    arguments: json!({"path": "b.txt", "content": "first\n"}).to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::Text("first done".to_owned()),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "c2".to_owned(),
+                    name: "write".to_owned(),
+                    arguments: json!({"path": "c.txt", "content": "second\n"}).to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::Text("second done".to_owned()),
+                StreamEvent::Done,
+            ],
+        ]);
+        let mut config = Config::default();
+        config.permissions.insert("write".to_owned(), Policy::Allow);
+        let agent = spawn_background(
+            "write b".to_owned(),
+            provider,
+            config,
+            wt_path.clone(),
+            DEFAULT_STEPS,
+            Some(wt),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let first = wait_event(&mut background, Duration::from_secs(10)).expect("first event");
+        assert_eq!(first.status, "done", "{}", first.tail);
+        assert!(first.tail.contains(&branch), "{}", first.tail);
+        assert!(first.tail.contains("b.txt"), "{}", first.tail);
+        assert!(!wt_path.exists(), "worktree removed after the turn");
+        assert!(!repo.join("b.txt").exists(), "main tree untouched");
+        assert!(branch_exists(&repo, &branch));
+
+        assert_eq!(
+            background.agent_send(id, "write c").unwrap(),
+            format!("sent message to subagent {id}")
+        );
+        let second = wait_event(&mut background, Duration::from_secs(10)).expect("second event");
+        assert_eq!(second.status, "done", "{}", second.tail);
+        assert!(second.tail.contains("c.txt"), "{}", second.tail);
+        assert!(!wt_path.exists());
+        let files =
+            String::from_utf8_lossy(&git_out(&repo, &["ls-tree", "--name-only", &branch]).stdout)
+                .to_string();
+        assert!(
+            files.contains("b.txt") && files.contains("c.txt"),
+            "{files}"
+        );
+        assert_eq!(
+            background.agent_cancel(id).unwrap(),
+            format!("cancelled subagent {id}")
+        );
+        assert!(
+            branch_exists(&repo, &branch),
+            "branch kept after successful work"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn cancelling_an_isolated_subagent_removes_worktree_and_branch() {
+        let repo = git_repo("cancel");
+        let wt = Worktree::create(&repo).unwrap();
+        let wt_path = wt.path.clone();
+        let branch = wt.branch.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn Provider> = Arc::new(SlowProvider {
+            started: Arc::clone(&started),
+        });
+        let agent = spawn_background(
+            "long job".to_owned(),
+            provider,
+            Config::default(),
+            wt_path.clone(),
+            DEFAULT_STEPS,
+            Some(wt),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slow provider never started"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            background.agent_cancel(id).unwrap(),
+            format!("cancelled subagent {id}")
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while wt_path.exists() || branch_exists(&repo, &branch) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree or branch not cleaned up"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn background_isolated_commit_failure_fails_turn_and_keeps_worktree() {
+        let repo = git_repo("commit-fail");
+        let wt = Worktree::create(&repo).unwrap();
+        let wt_path = wt.path.clone();
+        let branch = wt.branch.clone();
+        let git_dir = std::path::PathBuf::from(
+            String::from_utf8_lossy(
+                &git_out(&wt_path, &["rev-parse", "--absolute-git-dir"]).stdout,
+            )
+            .trim(),
+        );
+        std::fs::write(wt_path.join("b.txt"), "work\n").unwrap();
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        let (provider, _handle) = scripted(vec![vec![
+            StreamEvent::Text("done".to_owned()),
+            StreamEvent::Done,
+        ]]);
+        let agent = spawn_background(
+            "write".to_owned(),
+            provider,
+            Config::default(),
+            wt_path.clone(),
+            DEFAULT_STEPS,
+            Some(wt),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let event = wait_event(&mut background, Duration::from_secs(10)).expect("event");
+        assert!(
+            event.status.starts_with("failed: worktree commit failed"),
+            "{}",
+            event.status
+        );
+        assert!(
+            event.status.contains(&wt_path.display().to_string()),
+            "{}",
+            event.status
+        );
+        assert!(
+            wt_path.join("b.txt").is_file(),
+            "worktree kept with uncommitted changes"
+        );
+        assert!(branch_exists(&repo, &branch));
+        std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+        background.agent_cancel(id).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while wt_path.exists() || branch_exists(&repo, &branch) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree or branch not cleaned up after cancel"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

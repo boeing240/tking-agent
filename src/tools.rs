@@ -303,6 +303,12 @@ impl BackgroundTasks {
     }
 }
 
+impl Drop for BackgroundTasks {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}
+
 fn kill_tree(child: &mut Child) {
     let pid = child.id().to_string();
     let _ = Command::new("taskkill")
@@ -424,6 +430,13 @@ impl PersistentShell {
             root,
             inner: None,
             counter: 0,
+        }
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
+        if self.root != root {
+            self.reset();
+            self.root = root;
         }
     }
 
@@ -1402,7 +1415,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task".to_owned(),
-            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32); background=true returns a task id instead of waiting.".to_owned(),
+            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32); background=true returns a task id instead of waiting; isolate=true runs in a temporary git worktree on branch tking-agent/<id>.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1410,7 +1423,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "description": {"type": "string"},
                     "provider": {"type": "string", "description": "Provider name from config; defaults to the current provider."},
                     "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum tool steps for the subagent (default 8, max 32)."},
-                    "background": {"type": "boolean", "description": "Run the subagent in the background; returns a task id."}
+                    "background": {"type": "boolean", "description": "Run the subagent in the background; returns a task id."},
+                    "isolate": {"type": "boolean", "description": "Run the subagent in a temporary git worktree on branch tking-agent/<id>; requires a git repository."}
                 },
                 "required": ["prompt"]
             }),

@@ -15,10 +15,12 @@ pub mod subagent;
 pub mod tools;
 pub mod tui;
 pub mod usage;
+pub mod worktree;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,7 +48,14 @@ const MIN_COMPACT_KEEP: usize = 4;
 const NOTIFY_AFTER: Duration = Duration::from_secs(15);
 const MAX_TURN_STEPS: usize = 24;
 
-type PendingTask = (usize, String, Arc<dyn Provider>, usize, Instant);
+struct PendingTask {
+    index: usize,
+    prompt: String,
+    provider: Arc<dyn Provider>,
+    max_steps: usize,
+    started: Instant,
+    worktree: Option<worktree::Worktree>,
+}
 
 pub fn debug_log(message: &str) {
     if let Ok(path) = std::env::var("TKING_AGENT_DEBUG") {
@@ -913,32 +922,50 @@ impl Agent {
                         match task_args(&args) {
                             Ok(task) => match self.task_provider(task.provider.as_deref()) {
                                 Ok(provider) => {
-                                    if task.background {
-                                        let started = Instant::now();
-                                        let handle = subagent::spawn_background(
-                                            task.prompt,
-                                            provider,
-                                            self.config.clone(),
-                                            self.root.clone(),
-                                            task.max_steps,
-                                        );
-                                        let id = self.background.register_agent(handle);
-                                        outcomes[index] = Some((
-                                            ToolOutcome::ok(format!(
-                                                "started background subagent {id}"
-                                            )),
-                                            started.elapsed(),
-                                        ));
-                                        self.update_status(tui);
-                                        tui.refresh_footer();
+                                    let prepared = if task.isolate {
+                                        worktree::Worktree::create(&self.root).map(|wt| {
+                                            let path = wt.path.clone();
+                                            (path, Some(wt))
+                                        })
                                     } else {
-                                        parallel.push((
-                                            index,
-                                            task.prompt,
-                                            provider,
-                                            task.max_steps,
-                                            Instant::now(),
-                                        ));
+                                        Ok((self.root.clone(), None))
+                                    };
+                                    match prepared {
+                                        Ok((root, worktree)) => {
+                                            if task.background {
+                                                let started = Instant::now();
+                                                let handle = subagent::spawn_background(
+                                                    task.prompt,
+                                                    provider,
+                                                    self.config.clone(),
+                                                    root,
+                                                    task.max_steps,
+                                                    worktree,
+                                                );
+                                                let id = self.background.register_agent(handle);
+                                                outcomes[index] = Some((
+                                                    ToolOutcome::ok(format!(
+                                                        "started background subagent {id}"
+                                                    )),
+                                                    started.elapsed(),
+                                                ));
+                                                self.update_status(tui);
+                                                tui.refresh_footer();
+                                            } else {
+                                                parallel.push(PendingTask {
+                                                    index,
+                                                    prompt: task.prompt,
+                                                    provider,
+                                                    max_steps: task.max_steps,
+                                                    started: Instant::now(),
+                                                    worktree,
+                                                });
+                                            }
+                                        }
+                                        Err(err) => {
+                                            outcomes[index] =
+                                                Some((ToolOutcome::err(err), Duration::ZERO));
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -970,18 +997,58 @@ impl Agent {
             let (tx, rx) = mpsc::channel();
             let total = parallel.len();
             let mut starts: HashMap<usize, Instant> = HashMap::new();
-            for (index, prompt, provider, max_steps, started) in parallel {
-                starts.insert(index, started);
+            let abandoned = Arc::new(AtomicBool::new(false));
+            for task in parallel {
+                starts.insert(task.index, task.started);
                 let config = config.clone();
-                let root = root.clone();
+                let base_root = root.clone();
+                let abandoned = Arc::clone(&abandoned);
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let outcome = match subagent::run(&prompt, &provider, &config, &root, max_steps)
-                    {
-                        Ok(text) => ToolOutcome::ok(text),
-                        Err(err) => ToolOutcome::err(err),
+                    let task_root = task
+                        .worktree
+                        .as_ref()
+                        .map(|wt| wt.path.clone())
+                        .unwrap_or(base_root);
+                    let result = subagent::run(
+                        &task.prompt,
+                        &task.provider,
+                        &config,
+                        &task_root,
+                        task.max_steps,
+                    );
+                    let result = if abandoned.load(Ordering::SeqCst) || cancel::requested() {
+                        Err("cancelled".to_owned())
+                    } else {
+                        result
                     };
-                    let _ = tx.send((index, outcome));
+                    let outcome = match (result, task.worktree) {
+                        (Ok(text), Some(mut wt)) => match wt.commit() {
+                            Ok(report) => {
+                                let mut content = format!("{text}\n\n{}", report.render());
+                                if let Err(err) = wt.detach(true) {
+                                    content
+                                        .push_str(&format!("\n[worktree cleanup failed: {err}]"));
+                                }
+                                ToolOutcome::ok(content)
+                            }
+                            Err(err) => ToolOutcome::err(format!(
+                                "worktree commit failed: {err} (worktree kept at {})",
+                                wt.path.display()
+                            )),
+                        },
+                        (Ok(text), None) => ToolOutcome::ok(text),
+                        (Err(err), Some(mut wt)) => {
+                            let mut content = err;
+                            if let Err(clean_err) = wt.detach(false) {
+                                content
+                                    .push_str(&format!("\n[worktree cleanup failed: {clean_err}]"));
+                            }
+                            ToolOutcome::err(content)
+                        }
+                        (Err(err), None) => ToolOutcome::err(err),
+                    };
+                    let _ = tx.send((task.index, outcome));
                 });
             }
             let mut received = 0;
@@ -989,6 +1056,7 @@ impl Agent {
                 tui.tick();
                 let _ = self.drain_background_events(tui);
                 if cancel::poll() {
+                    abandoned.store(true, Ordering::SeqCst);
                     break;
                 }
                 match rx.recv_timeout(Duration::from_millis(50)) {
@@ -1589,6 +1657,7 @@ struct TaskArgs {
     provider: Option<String>,
     max_steps: usize,
     background: bool,
+    isolate: bool,
 }
 
 fn task_args(args: &Value) -> Result<TaskArgs, String> {
@@ -1621,11 +1690,17 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err("`background` must be a boolean".to_owned()),
     };
+    let isolate = match args.get("isolate") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("`isolate` must be a boolean".to_owned()),
+    };
     Ok(TaskArgs {
         prompt,
         provider,
         max_steps,
         background,
+        isolate,
     })
 }
 
@@ -2348,6 +2423,7 @@ mod tests {
         assert_eq!(task.provider, None);
         assert_eq!(task.max_steps, 8);
         assert!(!task.background);
+        assert!(!task.isolate);
         let task = task_args(
             &json!({"prompt": "do it", "provider": " other ", "max_steps": 3, "background": true}),
         )
@@ -2355,6 +2431,9 @@ mod tests {
         assert_eq!(task.provider.as_deref(), Some("other"));
         assert_eq!(task.max_steps, 3);
         assert!(task.background);
+        let task = task_args(&json!({"prompt": "do it", "isolate": true})).unwrap();
+        assert!(task.isolate);
+        assert!(!task.background);
         let task =
             task_args(&json!({"prompt": "do it", "provider": "  ", "max_steps": 100})).unwrap();
         assert_eq!(task.provider, None);
@@ -2383,6 +2462,11 @@ mod tests {
             task_args(&json!({"prompt": "x", "background": "yes"}))
                 .unwrap_err()
                 .contains("`background` must be a boolean")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "isolate": "yes"}))
+                .unwrap_err()
+                .contains("`isolate` must be a boolean")
         );
     }
 
@@ -2624,6 +2708,310 @@ mod tests {
 
         let cancelled = agent.run_calls(
             &[task_call("t4", "task_cancel", json!({"task_id": 1}))],
+            &mut tui,
+        );
+        assert_eq!(cancelled[0].0.content, "cancelled subagent 1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn git_run(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn git_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-task-git-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_run(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "committed\n").unwrap();
+        git_run(&root, &["add", "-A"]);
+        git_run(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        root
+    }
+
+    #[test]
+    fn task_isolate_requires_a_git_repository() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-task-nogit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent
+            .config
+            .permissions
+            .insert("task".to_owned(), Policy::Allow);
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit", "isolate": true}),
+            )],
+            &mut tui,
+        );
+        assert!(outcomes[0].0.is_error);
+        assert!(
+            outcomes[0].0.content.contains("requires a git repository"),
+            "{}",
+            outcomes[0].0.content
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_isolate_runs_in_worktree_and_keeps_branch() {
+        let root = git_repo("foreground");
+        std::fs::write(root.join("a.txt"), "dirty main tree\n").unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({"path": "a.txt"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c2".to_owned(),
+                        name: "write".to_owned(),
+                        arguments: json!({"path": "b.txt", "content": "subagent\n"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![
+                    StreamEvent::Text("done in worktree".to_owned()),
+                    StreamEvent::Done,
+                ],
+            ]),
+            delay: Duration::from_millis(1),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        for tool in ["task", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit b", "isolate": true}),
+            )],
+            &mut tui,
+        );
+        let outcome = &outcomes[0].0;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("done in worktree"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("branch tking-agent/"),
+            "{}",
+            outcome.content
+        );
+        assert!(outcome.content.contains("b.txt"), "{}", outcome.content);
+        let requests = provider.requests.lock().unwrap();
+        let tool_message = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .unwrap();
+        assert!(
+            tool_message.content.contains("committed"),
+            "{}",
+            tool_message.content
+        );
+        assert!(
+            !tool_message.content.contains("dirty main tree"),
+            "{}",
+            tool_message.content
+        );
+        drop(requests);
+        assert!(!root.join("b.txt").exists(), "main tree stays untouched");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "dirty main tree\n"
+        );
+        let branch = outcome
+            .content
+            .split_whitespace()
+            .find(|word| word.starts_with("tking-agent/"))
+            .unwrap()
+            .to_owned();
+        let exists = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(exists.status.success(), "branch {branch} must exist");
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_isolate_error_removes_worktree_and_branch() {
+        let root = git_repo("error");
+        let mut agent = test_agent(&root, None);
+        agent.provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(Vec::new()),
+            delay: Duration::from_millis(1),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent
+            .config
+            .permissions
+            .insert("task".to_owned(), Policy::Allow);
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit", "isolate": true}),
+            )],
+            &mut tui,
+        );
+        assert!(outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        assert!(
+            outcomes[0].0.content.contains("no scripted turns left"),
+            "{}",
+            outcomes[0].0.content
+        );
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let branches = git_run(&root, &["branch", "--list", "tking-agent/*"]);
+        assert!(branches.is_empty(), "{branches}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_isolated_task_reports_branch_and_keeps_main_tree() {
+        let root = git_repo("bg-agent");
+        let mut agent = test_agent(&root, None);
+        agent.provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "write".to_owned(),
+                        arguments: json!({"path": "b.txt", "content": "bg\n"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![StreamEvent::Text("bg done".to_owned()), StreamEvent::Done],
+            ]),
+            delay: Duration::from_millis(1),
+            requests: Mutex::new(Vec::new()),
+        });
+        for tool in ["task", "task_cancel", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let started = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "bg edit", "background": true, "isolate": true}),
+            )],
+            &mut tui,
+        );
+        assert_eq!(started[0].0.content, "started background subagent 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished_events(&agent) == 0 {
+            agent.drain_background_events(&mut tui).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "no finished event: {:?}",
+                agent.messages
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let event = agent.messages.last().unwrap().content.clone();
+        assert!(
+            event.contains("[background subagent 1 finished: done]"),
+            "{event}"
+        );
+        assert!(event.contains("branch tking-agent/"), "{event}");
+        assert!(event.contains("b.txt"), "{event}");
+        assert!(!root.join("b.txt").exists(), "main tree untouched");
+        let branch = event
+            .split_whitespace()
+            .find(|word| word.starts_with("tking-agent/"))
+            .unwrap()
+            .to_owned();
+        let exists = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(exists.status.success(), "branch {branch} must exist");
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let cancelled = agent.run_calls(
+            &[task_call("t2", "task_cancel", json!({"task_id": 1}))],
             &mut tui,
         );
         assert_eq!(cancelled[0].0.content, "cancelled subagent 1");
