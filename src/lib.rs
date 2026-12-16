@@ -923,10 +923,12 @@ impl Agent {
                             Ok(task) => match self.task_provider(task.provider.as_deref()) {
                                 Ok(provider) => {
                                     let prepared = if task.isolate {
-                                        worktree::Worktree::create(&self.root).map(|wt| {
-                                            let path = wt.path.clone();
-                                            (path, Some(wt))
-                                        })
+                                        worktree::Worktree::create_with(&self.root, task.merge).map(
+                                            |wt| {
+                                                let path = wt.path.clone();
+                                                (path, Some(wt))
+                                            },
+                                        )
                                     } else {
                                         Ok((self.root.clone(), None))
                                     };
@@ -1026,9 +1028,27 @@ impl Agent {
                         (Ok(text), Some(mut wt)) => match wt.commit() {
                             Ok(report) => {
                                 let mut content = format!("{text}\n\n{}", report.render());
+                                let mut detached = true;
                                 if let Err(err) = wt.detach(true) {
+                                    detached = false;
                                     content
                                         .push_str(&format!("\n[worktree cleanup failed: {err}]"));
+                                }
+                                if detached && wt.merge_requested() {
+                                    match wt.merge_into_base() {
+                                        Ok(summary) => {
+                                            content = format!(
+                                                "{text}\n\n{}",
+                                                report.render_merged(&summary)
+                                            );
+                                        }
+                                        Err(err) => {
+                                            content.push_str(&format!(
+                                                "\nmerge failed: {err} (branch {} kept)",
+                                                wt.branch
+                                            ));
+                                        }
+                                    }
                                 }
                                 ToolOutcome::ok(content)
                             }
@@ -1658,6 +1678,7 @@ struct TaskArgs {
     max_steps: usize,
     background: bool,
     isolate: bool,
+    merge: bool,
 }
 
 fn task_args(args: &Value) -> Result<TaskArgs, String> {
@@ -1695,12 +1716,21 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err("`isolate` must be a boolean".to_owned()),
     };
+    let merge = match args.get("merge") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("`merge` must be a boolean".to_owned()),
+    };
+    if merge && !isolate {
+        return Err("`merge` requires `isolate: true`".to_owned());
+    }
     Ok(TaskArgs {
         prompt,
         provider,
         max_steps,
         background,
         isolate,
+        merge,
     })
 }
 
@@ -2424,6 +2454,7 @@ mod tests {
         assert_eq!(task.max_steps, 8);
         assert!(!task.background);
         assert!(!task.isolate);
+        assert!(!task.merge);
         let task = task_args(
             &json!({"prompt": "do it", "provider": " other ", "max_steps": 3, "background": true}),
         )
@@ -2434,6 +2465,10 @@ mod tests {
         let task = task_args(&json!({"prompt": "do it", "isolate": true})).unwrap();
         assert!(task.isolate);
         assert!(!task.background);
+        assert!(!task.merge);
+        let task = task_args(&json!({"prompt": "do it", "isolate": true, "merge": true})).unwrap();
+        assert!(task.isolate);
+        assert!(task.merge);
         let task =
             task_args(&json!({"prompt": "do it", "provider": "  ", "max_steps": 100})).unwrap();
         assert_eq!(task.provider, None);
@@ -2467,6 +2502,16 @@ mod tests {
             task_args(&json!({"prompt": "x", "isolate": "yes"}))
                 .unwrap_err()
                 .contains("`isolate` must be a boolean")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "merge": "yes"}))
+                .unwrap_err()
+                .contains("`merge` must be a boolean")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "merge": true}))
+                .unwrap_err()
+                .contains("`merge` requires `isolate: true`")
         );
     }
 
@@ -3001,6 +3046,282 @@ mod tests {
             .output()
             .unwrap();
         assert!(exists.status.success(), "branch {branch} must exist");
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let cancelled = agent.run_calls(
+            &[task_call("t2", "task_cancel", json!({"task_id": 1}))],
+            &mut tui,
+        );
+        assert_eq!(cancelled[0].0.content, "cancelled subagent 1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn scripted_write_provider(content: &str, text: &str) -> Arc<ScriptedProvider> {
+        Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "write".to_owned(),
+                        arguments: json!({"path": "b.txt", "content": content}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![StreamEvent::Text(text.to_owned()), StreamEvent::Done],
+            ]),
+            delay: Duration::from_millis(1),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn task_isolate_merge_merges_branch_into_clean_main_tree() {
+        let root = git_repo("merge-ok");
+        let mut agent = test_agent(&root, None);
+        agent.provider = scripted_write_provider("merged\n", "done in worktree");
+        for tool in ["task", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit b", "isolate": true, "merge": true}),
+            )],
+            &mut tui,
+        );
+        let outcome = &outcomes[0].0;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("auto-merged"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("merged into"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap().trim(),
+            "merged"
+        );
+        let branches = git_run(&root, &["branch", "--list", "tking-agent/*"]);
+        assert!(branches.is_empty(), "{branches}");
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_isolate_merge_requires_clean_main_tree() {
+        let root = git_repo("merge-dirty-start");
+        std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = scripted_write_provider("never\n", "never");
+        agent.provider = provider.clone();
+        for tool in ["task", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit b", "isolate": true, "merge": true}),
+            )],
+            &mut tui,
+        );
+        assert!(outcomes[0].0.is_error);
+        assert!(
+            outcomes[0].0.content.contains("clean working tree"),
+            "{}",
+            outcomes[0].0.content
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let branches = git_run(&root, &["branch", "--list", "tking-agent/*"]);
+        assert!(branches.is_empty(), "{branches}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct DirtyingProvider {
+        root: std::path::PathBuf,
+        turns: Mutex<Vec<Vec<StreamEvent>>>,
+    }
+
+    impl Provider for DirtyingProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted-model"
+        }
+
+        fn stream(
+            &self,
+            _request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            let _ = std::fs::write(self.root.join("a.txt"), "changed during run\n");
+            let mut turns = self.turns.lock().unwrap();
+            if turns.is_empty() {
+                return Err("no scripted turns left".to_owned());
+            }
+            for event in turns.remove(0) {
+                on_event(event);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn task_isolate_merge_failure_keeps_branch_and_reports_stat() {
+        let root = git_repo("merge-fail");
+        let mut agent = test_agent(&root, None);
+        agent.provider = Arc::new(DirtyingProvider {
+            root: root.clone(),
+            turns: Mutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "write".to_owned(),
+                        arguments: json!({"path": "b.txt", "content": "race\n"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![
+                    StreamEvent::Text("done in worktree".to_owned()),
+                    StreamEvent::Done,
+                ],
+            ]),
+        });
+        for tool in ["task", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({"prompt": "edit b", "isolate": true, "merge": true}),
+            )],
+            &mut tui,
+        );
+        let outcome = &outcomes[0].0;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("merge failed"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("clean working tree"),
+            "{}",
+            outcome.content
+        );
+        assert!(outcome.content.contains("b.txt"), "{}", outcome.content);
+        let branch = outcome
+            .content
+            .split_whitespace()
+            .find(|word| word.starts_with("tking-agent/"))
+            .unwrap()
+            .to_owned();
+        let exists = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(exists.status.success(), "branch {branch} must be kept");
+        assert!(!root.join("b.txt").exists());
+        let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_isolated_merge_merges_into_main_tree() {
+        let root = git_repo("bg-merge");
+        let mut agent = test_agent(&root, None);
+        agent.provider = scripted_write_provider("bg merged\n", "bg done");
+        for tool in ["task", "task_cancel", "write"] {
+            agent
+                .config
+                .permissions
+                .insert(tool.to_owned(), Policy::Allow);
+        }
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let started = agent.run_calls(
+            &[task_call(
+                "t1",
+                "task",
+                json!({
+                    "prompt": "bg edit",
+                    "background": true,
+                    "isolate": true,
+                    "merge": true
+                }),
+            )],
+            &mut tui,
+        );
+        assert_eq!(started[0].0.content, "started background subagent 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished_events(&agent) == 0 {
+            agent.drain_background_events(&mut tui).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "no finished event: {:?}",
+                agent.messages
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let event = agent.messages.last().unwrap().content.clone();
+        assert!(
+            event.contains("[background subagent 1 finished: done]"),
+            "{event}"
+        );
+        assert!(event.contains("auto-merged"), "{event}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap().trim(),
+            "bg merged"
+        );
+        let branches = git_run(&root, &["branch", "--list", "tking-agent/*"]);
+        assert!(branches.is_empty(), "{branches}");
         let worktrees = git_run(&root, &["worktree", "list", "--porcelain"]);
         assert_eq!(
             worktrees

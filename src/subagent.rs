@@ -30,16 +30,29 @@ impl WorkerState {
         let mut specs = tools::specs();
         specs.retain(|spec| !agent_only_tool(&spec.name));
         WorkerState {
-            messages: vec![Message::system(format!(
-                "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
-                root.display()
-            ))],
+            messages: vec![Message::system(system_prompt(root))],
             specs,
             todos: Vec::new(),
             background: BackgroundTasks::default(),
             shell: PersistentShell::new(root.to_path_buf()),
         }
     }
+
+    fn set_root(&mut self, root: &Path) {
+        self.shell.set_root(root.to_path_buf());
+        if let Some(first) = self.messages.first_mut()
+            && first.role == "system"
+        {
+            first.content = system_prompt(root);
+        }
+    }
+}
+
+fn system_prompt(root: &Path) -> String {
+    format!(
+        "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
+        root.display()
+    )
 }
 
 fn agent_only_tool(name: &str) -> bool {
@@ -335,6 +348,7 @@ pub fn spawn_background(
         let mut root = root;
         let mut worktree = worktree;
         let repo = worktree.as_ref().map(|wt| wt.repo.clone());
+        let merge = worktree.as_ref().is_some_and(|wt| wt.merge_requested());
         let mut keep_branch = false;
         let mut state = WorkerState::new(&root);
         let mut next_prompt = Some(prompt);
@@ -363,10 +377,10 @@ pub fn spawn_background(
             if worktree.is_none()
                 && let Some(repo) = repo.as_deref()
             {
-                match Worktree::create_in(repo) {
+                match Worktree::create_in_with(repo, merge) {
                     Ok(wt) => {
                         root = wt.path.clone();
-                        state.shell.set_root(root.clone());
+                        state.set_root(&root);
                         worktree = Some(wt);
                     }
                     Err(err) => {
@@ -382,7 +396,8 @@ pub fn spawn_background(
                     fail_worker(&worker_shared, &format!("cannot restore worktree: {err}"));
                     continue;
                 }
-                state.shell.set_root(wt.path.clone());
+                let path = wt.path.clone();
+                state.set_root(&path);
             }
             state.messages.push(Message::user(user_text));
             let progress = {
@@ -405,17 +420,47 @@ pub fn spawn_background(
             }
             match result {
                 Ok(_) => {
+                    let mut merged = false;
                     if let Some(wt) = worktree.as_mut() {
                         state.shell.reset();
                         state.background.kill_all();
                         match wt.commit() {
                             Ok(report) => {
                                 keep_branch = true;
-                                append_output(&worker_shared, &format!("\n{}\n", report.render()));
-                                if let Err(err) = wt.detach(true) {
+                                let detached = match wt.detach(true) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        append_output(
+                                            &worker_shared,
+                                            &format!("[worktree cleanup failed: {err}]\n"),
+                                        );
+                                        false
+                                    }
+                                };
+                                if detached && wt.merge_requested() {
+                                    match wt.merge_into_base() {
+                                        Ok(summary) => {
+                                            append_output(
+                                                &worker_shared,
+                                                &format!("\n{}\n", report.render_merged(&summary)),
+                                            );
+                                            merged = true;
+                                        }
+                                        Err(err) => {
+                                            append_output(
+                                                &worker_shared,
+                                                &format!(
+                                                    "\n{}\nmerge failed: {err} (branch {} kept)\n",
+                                                    report.render(),
+                                                    wt.branch
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else {
                                     append_output(
                                         &worker_shared,
-                                        &format!("[worktree cleanup failed: {err}]\n"),
+                                        &format!("\n{}\n", report.render()),
                                     );
                                 }
                             }
@@ -428,6 +473,10 @@ pub fn spawn_background(
                                 continue;
                             }
                         }
+                    }
+                    if merged {
+                        worktree = None;
+                        keep_branch = false;
                     }
                     let mut guard = worker_shared.lock().unwrap_or_else(|err| err.into_inner());
                     if guard.status == AgentStatus::Cancelled {
@@ -1171,6 +1220,192 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn background_isolated_merge_creates_fresh_worktree_on_follow_up() {
+        let repo = git_repo("bg-merge-follow");
+        let wt = Worktree::create_with(&repo, true).unwrap();
+        let first_path = wt.path.clone();
+        let branch = wt.branch.clone();
+        let (provider, handle) = scripted(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "c1".to_owned(),
+                    name: "write".to_owned(),
+                    arguments: json!({"path": "b.txt", "content": "first\n"}).to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::Text("first done".to_owned()),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "c2".to_owned(),
+                    name: "write".to_owned(),
+                    arguments: json!({"path": "c.txt", "content": "second\n"}).to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::Text("second done".to_owned()),
+                StreamEvent::Done,
+            ],
+        ]);
+        let mut config = Config::default();
+        config.permissions.insert("write".to_owned(), Policy::Allow);
+        let agent = spawn_background(
+            "write b".to_owned(),
+            provider,
+            config,
+            first_path.clone(),
+            DEFAULT_STEPS,
+            Some(wt),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let first = wait_event(&mut background, Duration::from_secs(10)).expect("first event");
+        assert_eq!(first.status, "done", "{}", first.tail);
+        assert!(first.tail.contains("auto-merged"), "{}", first.tail);
+        assert!(first.tail.contains(&branch), "{}", first.tail);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap().trim(),
+            "first"
+        );
+        assert!(!first_path.exists(), "old worktree removed");
+        assert!(!branch_exists(&repo, &branch), "merged branch deleted");
+
+        assert_eq!(
+            background.agent_send(id, "write c").unwrap(),
+            format!("sent message to subagent {id}")
+        );
+        let second = wait_event(&mut background, Duration::from_secs(10)).expect("second event");
+        assert_eq!(second.status, "done", "{}", second.tail);
+        assert!(second.tail.contains("auto-merged"), "{}", second.tail);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("c.txt")).unwrap().trim(),
+            "second"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap().trim(),
+            "first"
+        );
+        let branches =
+            String::from_utf8_lossy(&git_out(&repo, &["branch", "--list", "tking-agent/*"]).stdout)
+                .to_string();
+        assert!(branches.is_empty(), "{branches}");
+        let worktrees =
+            String::from_utf8_lossy(&git_out(&repo, &["worktree", "list", "--porcelain"]).stdout)
+                .to_string();
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
+        let requests = handle.requests.lock().unwrap();
+        assert!(requests.len() >= 4, "{}", requests.len());
+        let old_path = first_path.display().to_string();
+        assert!(
+            requests[0].messages[0].content.contains(&old_path),
+            "{}",
+            requests[0].messages[0].content
+        );
+        assert!(
+            !requests[2].messages[0].content.contains(&old_path),
+            "follow-up system prompt still names the removed worktree: {}",
+            requests[2].messages[0].content
+        );
+        assert!(
+            requests[2].messages[0].content.contains("worktrees"),
+            "{}",
+            requests[2].messages[0].content
+        );
+        drop(requests);
+        background.agent_cancel(id).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    struct DirtyingProvider {
+        main: std::path::PathBuf,
+        turns: Mutex<Vec<Vec<StreamEvent>>>,
+    }
+
+    impl Provider for DirtyingProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted-model"
+        }
+
+        fn stream(
+            &self,
+            _request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            let _ = std::fs::write(self.main.join("a.txt"), "changed during run\n");
+            let mut turns = self.turns.lock().unwrap();
+            if turns.is_empty() {
+                return Err("no scripted turns left".to_owned());
+            }
+            for event in turns.remove(0) {
+                on_event(event);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn background_isolated_merge_failure_keeps_branch_and_reports_stat() {
+        let repo = git_repo("bg-merge-fail");
+        let wt = Worktree::create_with(&repo, true).unwrap();
+        let wt_path = wt.path.clone();
+        let branch = wt.branch.clone();
+        let provider: Arc<dyn Provider> = Arc::new(DirtyingProvider {
+            main: repo.clone(),
+            turns: Mutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "write".to_owned(),
+                        arguments: json!({"path": "b.txt", "content": "work\n"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ],
+                vec![StreamEvent::Text("done".to_owned()), StreamEvent::Done],
+            ]),
+        });
+        let mut config = Config::default();
+        config.permissions.insert("write".to_owned(), Policy::Allow);
+        let agent = spawn_background(
+            "write b".to_owned(),
+            provider,
+            config,
+            wt_path.clone(),
+            DEFAULT_STEPS,
+            Some(wt),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let event = wait_event(&mut background, Duration::from_secs(10)).expect("event");
+        assert_eq!(event.status, "done", "{}", event.tail);
+        assert!(event.tail.contains("merge failed"), "{}", event.tail);
+        assert!(event.tail.contains(&branch), "{}", event.tail);
+        assert!(event.tail.contains("b.txt"), "{}", event.tail);
+        assert!(
+            branch_exists(&repo, &branch),
+            "branch kept after merge failure"
+        );
+        assert!(!repo.join("b.txt").exists(), "main tree not merged");
+        assert!(!wt_path.exists(), "worktree removed");
+        background.agent_cancel(id).unwrap();
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

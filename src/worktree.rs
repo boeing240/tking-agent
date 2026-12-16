@@ -1,18 +1,23 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static MERGE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Debug)]
 pub struct Worktree {
     pub repo: PathBuf,
     pub path: PathBuf,
     pub branch: String,
     base: String,
     attached: bool,
+    merge: bool,
 }
 
+#[derive(Debug)]
 pub struct CommitReport {
     pub branch: String,
     pub diff_stat: String,
@@ -20,6 +25,17 @@ pub struct CommitReport {
 
 impl CommitReport {
     pub fn render(&self) -> String {
+        self.render_line(&format!(
+            "branch {} (merge with `git merge {}`)",
+            self.branch, self.branch
+        ))
+    }
+
+    pub fn render_merged(&self, summary: &str) -> String {
+        self.render_line(&format!("branch {} auto-merged: {summary}", self.branch))
+    }
+
+    fn render_line(&self, line: &str) -> String {
         let mut out = String::new();
         let stat = self.diff_stat.trim_end();
         if stat.is_empty() {
@@ -28,10 +44,8 @@ impl CommitReport {
             out.push_str(stat);
             out.push('\n');
         }
-        out.push_str(&format!(
-            "branch {} (merge with `git merge {}`)",
-            self.branch, self.branch
-        ));
+        out.push_str(line);
+        out.push('\n');
         out
     }
 }
@@ -72,16 +86,23 @@ fn next_id() -> String {
 
 impl Worktree {
     pub fn create(root: &Path) -> Result<Worktree, String> {
+        Worktree::create_with(root, false)
+    }
+
+    pub fn create_with(root: &Path, merge: bool) -> Result<Worktree, String> {
         let repo = git(root, &["rev-parse", "--show-toplevel"])
             .map_err(|_| "isolate requires a git repository".to_owned())?;
         let repo = repo.trim();
         if repo.is_empty() {
             return Err("isolate requires a git repository".to_owned());
         }
-        Worktree::create_in(Path::new(repo))
+        Worktree::create_in_with(Path::new(repo), merge)
     }
 
-    pub fn create_in(repo: &Path) -> Result<Worktree, String> {
+    pub fn create_in_with(repo: &Path, merge: bool) -> Result<Worktree, String> {
+        if merge {
+            ensure_merge_ready(repo)?;
+        }
         let base = git(repo, &["rev-parse", "HEAD"])
             .map_err(|err| format!("isolate requires a commit in the repository: {err}"))?;
         let id = next_id();
@@ -100,11 +121,78 @@ impl Worktree {
             branch,
             base: base.trim().to_owned(),
             attached: true,
+            merge,
         })
     }
 
     pub fn is_attached(&self) -> bool {
         self.attached
+    }
+
+    pub fn merge_requested(&self) -> bool {
+        self.merge
+    }
+
+    pub fn merge_into_base(&mut self) -> Result<String, String> {
+        if !self.merge {
+            return Err("merge was not requested".to_owned());
+        }
+        let _guard = MERGE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        ensure_merge_ready(&self.repo)?;
+        let head = git(&self.repo, &["rev-parse", "HEAD"])?;
+        let head = head.trim();
+        if head != self.base {
+            return Err(format!(
+                "main repository HEAD moved since the worktree was created ({} -> {})",
+                short_hash(&self.base),
+                short_hash(head)
+            ));
+        }
+        let target = git(&self.repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .filter(|name| !name.trim().is_empty() && name.trim() != "HEAD")
+            .unwrap_or_else(|| "HEAD".to_owned());
+        match git(
+            &self.repo,
+            &[
+                "-c",
+                "user.name=tking-agent",
+                "-c",
+                "user.email=tking-agent@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-edit",
+                &self.branch,
+            ],
+        ) {
+            Ok(output) => {
+                let summary = output
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .unwrap_or("merged")
+                    .to_owned();
+                let note = match git(&self.repo, &["branch", "-d", &self.branch]) {
+                    Ok(_) => String::new(),
+                    Err(err) => format!("; branch {} kept ({err})", self.branch),
+                };
+                Ok(format!("merged into {target} ({summary}){note}"))
+            }
+            Err(err) => {
+                if git(
+                    &self.repo,
+                    &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                )
+                .is_ok()
+                    && let Err(abort_err) = git(&self.repo, &["merge", "--abort"])
+                {
+                    return Err(format!("{err}; merge --abort failed: {abort_err}"));
+                }
+                Err(err)
+            }
+        }
     }
 
     pub fn reattach(&mut self) -> Result<(), String> {
@@ -175,6 +263,18 @@ impl Worktree {
     }
 }
 
+fn ensure_merge_ready(repo: &Path) -> Result<(), String> {
+    let status = git(repo, &["status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        return Err("merge requires a clean working tree in the main repository".to_owned());
+    }
+    Ok(())
+}
+
+fn short_hash(hash: &str) -> &str {
+    &hash[..hash.len().min(7)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,7 +334,7 @@ mod tests {
             std::env::temp_dir().join(format!("tking-agent-worktree-nogit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let err = Worktree::create(&root).err().expect("must fail");
+        let err = Worktree::create(&root).expect_err("must fail");
         assert!(err.contains("requires a git repository"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -308,7 +408,7 @@ mod tests {
         let git_dir =
             PathBuf::from(git(&worktree.path, &["rev-parse", "--absolute-git-dir"]).unwrap());
         std::fs::write(git_dir.join("index.lock"), "").unwrap();
-        let err = worktree.commit().err().expect("commit must fail");
+        let err = worktree.commit().expect_err("commit must fail");
         assert!(err.contains("index.lock"), "{err}");
         assert!(worktree.is_attached());
         assert!(worktree.path.join("b.txt").is_file());
@@ -316,6 +416,115 @@ mod tests {
         worktree.detach(false).unwrap();
         assert!(!worktree.path.exists());
         assert!(!branch_exists(&repo, &worktree.branch));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_merge_into_base_merges_and_deletes_branch() {
+        let repo = temp_repo("merge-ok");
+        let mut worktree = Worktree::create_with(&repo, true).unwrap();
+        assert!(worktree.merge_requested());
+        std::fs::write(worktree.path.join("b.txt"), "subagent\n").unwrap();
+        worktree.commit().unwrap();
+        worktree.detach(true).unwrap();
+        let summary = worktree.merge_into_base().unwrap();
+        assert!(summary.contains("merged into"), "{summary}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap().trim(),
+            "subagent"
+        );
+        assert!(!branch_exists(&repo, &worktree.branch));
+        let log = git(&repo, &["log", "--format=%s", "-1"]).unwrap();
+        assert!(log.contains("subagent work"), "{log}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_merge_refuses_dirty_main_tree_and_keeps_branch() {
+        let repo = temp_repo("merge-dirty");
+        let mut worktree = Worktree::create_with(&repo, true).unwrap();
+        std::fs::write(worktree.path.join("b.txt"), "subagent\n").unwrap();
+        worktree.commit().unwrap();
+        worktree.detach(true).unwrap();
+        std::fs::write(repo.join("a.txt"), "dirty\n").unwrap();
+        let err = worktree.merge_into_base().expect_err("merge must fail");
+        assert!(err.contains("clean working tree"), "{err}");
+        assert!(branch_exists(&repo, &worktree.branch));
+        assert!(!repo.join("b.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_merge_refuses_moved_head_and_keeps_branch() {
+        let repo = temp_repo("merge-moved");
+        let mut worktree = Worktree::create_with(&repo, true).unwrap();
+        std::fs::write(worktree.path.join("b.txt"), "subagent\n").unwrap();
+        worktree.commit().unwrap();
+        worktree.detach(true).unwrap();
+        std::fs::write(repo.join("a.txt"), "main moved\n").unwrap();
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "main moved",
+            ],
+        );
+        let err = worktree.merge_into_base().expect_err("merge must fail");
+        assert!(err.contains("HEAD moved"), "{err}");
+        assert!(branch_exists(&repo, &worktree.branch));
+        assert!(!repo.join("b.txt").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_merge_git_failure_keeps_branch_and_leaves_main_clean() {
+        let repo = temp_repo("merge-fail");
+        let mut worktree = Worktree::create_with(&repo, true).unwrap();
+        std::fs::write(worktree.path.join("b.txt"), "subagent\n").unwrap();
+        worktree.commit().unwrap();
+        worktree.detach(true).unwrap();
+        let git_dir = PathBuf::from(git(&repo, &["rev-parse", "--absolute-git-dir"]).unwrap());
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        let err = worktree.merge_into_base().expect_err("merge must fail");
+        assert!(!err.is_empty(), "{err}");
+        assert!(branch_exists(&repo, &worktree.branch));
+        assert!(!repo.join("b.txt").exists());
+        std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+        let status = git(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(status.is_empty(), "{status}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_create_with_merge_requires_clean_main_tree() {
+        let repo = temp_repo("merge-start-dirty");
+        std::fs::write(repo.join("a.txt"), "dirty\n").unwrap();
+        let err = Worktree::create_with(&repo, true).expect_err("must fail");
+        assert!(err.contains("clean working tree"), "{err}");
+        let branches = git(&repo, &["branch", "--list", "tking-agent/*"]).unwrap();
+        assert!(branches.is_empty(), "{branches}");
+        let worktrees = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(
+            worktrees
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{worktrees}"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 }
