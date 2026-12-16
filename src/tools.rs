@@ -444,7 +444,7 @@ impl PersistentShell {
                     .unwrap_or_default();
                 self.reset();
                 let text = clean_output(&bytes);
-                return Ok(format!(
+                return Err(format!(
                     "timed out after {} ms\nexit: -1\n{}",
                     timeout.as_millis(),
                     tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
@@ -1302,8 +1302,9 @@ mod tests {
                 &|| false,
                 &mut || {},
             )
-            .unwrap();
+            .unwrap_err();
         assert!(timed_out.contains("timed out"), "{timed_out}");
+        assert!(timed_out.contains("exit: -1"), "{timed_out}");
         let after = shell
             .run("cd", Duration::from_secs(10), &|| false, &mut || {})
             .unwrap();

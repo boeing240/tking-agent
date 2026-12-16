@@ -234,7 +234,22 @@ pub fn tool_result_lines(
     let time = format_elapsed(elapsed);
     let content_lines: Vec<&str> = outcome.content.lines().collect();
     let mut preview: Vec<String> = Vec::new();
-    let header = if outcome.is_error {
+    let timeout = (name == "shell" && outcome.is_error)
+        .then(|| {
+            content_lines
+                .iter()
+                .find_map(|line| line.strip_prefix("timed out after "))
+        })
+        .flatten();
+    let header = if let Some(after) = timeout {
+        preview.extend(
+            content_lines
+                .iter()
+                .filter(|line| !line.starts_with("timed out after ") && !line.starts_with("exit: "))
+                .map(|line| (*line).to_owned()),
+        );
+        format!("timed out after {after} · {time}")
+    } else if outcome.is_error {
         preview.extend(content_lines.iter().map(|line| (*line).to_owned()));
         format!("error · {time}")
     } else if let Some((added, removed)) = parse_diff(&outcome.content) {
@@ -382,6 +397,13 @@ mod tests {
         assert_eq!(icon, "✗");
         assert_eq!(header, "error · 0.1s");
         assert_eq!(preview, vec!["boom".to_owned()]);
+
+        let timeout = ToolOutcome::err("timed out after 4000 ms\nexit: -1\npartial output");
+        let (icon, header, preview) =
+            tool_result_lines("shell", &timeout, Duration::from_millis(4100));
+        assert_eq!(icon, "✗");
+        assert_eq!(header, "timed out after 4000 ms · 4.1s");
+        assert_eq!(preview, vec!["partial output".to_owned()]);
 
         let many: String = (0..10)
             .map(|index| format!("line {index}"))
