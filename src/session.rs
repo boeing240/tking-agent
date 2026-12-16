@@ -20,6 +20,7 @@ pub struct SessionInfo {
     pub id: String,
     pub updated: u64,
     pub preview: String,
+    pub messages: usize,
 }
 
 pub struct Session {
@@ -80,6 +81,27 @@ impl Session {
         load_messages(&self.path())
     }
 
+    pub fn rewrite(&self, messages: &[Message]) -> Result<(), String> {
+        let path = self.path();
+        let temp = path.with_extension("jsonl.tmp");
+        let mut text = String::new();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        for message in messages {
+            let entry = Entry {
+                message: message.clone(),
+                at: now,
+            };
+            let line = serde_json::to_string(&entry).map_err(|err| err.to_string())?;
+            text.push_str(&line);
+            text.push('\n');
+        }
+        fs::write(&temp, text).map_err(|err| format!("cannot write {}: {err}", temp.display()))?;
+        fs::rename(&temp, &path).map_err(|err| format!("cannot replace {}: {err}", path.display()))
+    }
+
     pub fn list(root: &Path) -> Vec<SessionInfo> {
         let dir = sessions_dir(root);
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -115,6 +137,7 @@ impl Session {
                 id: id.to_owned(),
                 updated,
                 preview,
+                messages: messages.len(),
             });
         }
         sessions.sort_by_key(|item| std::cmp::Reverse(item.updated));
@@ -151,6 +174,31 @@ fn truncate(text: &str, limit: usize) -> String {
     out
 }
 
+pub fn format_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +233,32 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, session.id());
         assert_eq!(listed[0].preview, "hello");
+        assert_eq!(listed[0].messages, 3);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_replaces_the_session_file_with_compacted_messages() {
+        let root = temp_root("rewrite");
+        let session = Session::new(&root).unwrap();
+        session.append(&Message::user("one")).unwrap();
+        session.append(&Message::assistant("two")).unwrap();
+        let summary = Message::system("Summary of earlier conversation: stuff");
+        session
+            .rewrite(&[summary.clone(), Message::user("tail")])
+            .unwrap();
+        let loaded = session.load().unwrap();
+        assert_eq!(loaded, vec![summary, Message::user("tail")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timestamps_format_as_utc_dates() {
+        assert_eq!(format_time(0), "1970-01-01 00:00");
+        assert_eq!(format_time(1_704_067_200_000), "2024-01-01 00:00");
+        assert_eq!(
+            format_time(1_704_067_200_000 + 3_661_000),
+            "2024-01-01 01:01"
+        );
     }
 }

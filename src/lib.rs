@@ -1,11 +1,13 @@
 pub mod bridge;
 pub mod cancel;
 pub mod config;
+pub mod instructions;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;
 pub mod permission;
 pub mod provider;
+pub mod render;
 pub mod session;
 pub mod skills;
 pub mod slash;
@@ -14,12 +16,12 @@ pub mod tools;
 pub mod tui;
 pub mod usage;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use serde_json::Value;
@@ -32,11 +34,14 @@ use crate::permission::PermissionEngine;
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::session::Session;
 use crate::slash::SlashCommand;
-use crate::tools::{BackgroundTasks, TodoItem, ToolContext, ToolOutcome};
+use crate::tools::{BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
 use crate::tui::{InputAction, Tui};
 use crate::usage::{Usage, estimate_tokens};
 
-pub const COMPACT_TOKEN_LIMIT: u64 = 24_000;
+const DEFAULT_CONTEXT_WINDOW: u64 = 32_000;
+const DEFAULT_COMPACT_AT: f64 = 0.75;
+const MIN_COMPACT_KEEP: usize = 4;
+const NOTIFY_AFTER: Duration = Duration::from_secs(15);
 const MAX_TURN_STEPS: usize = 24;
 
 pub fn debug_log(message: &str) {
@@ -60,6 +65,8 @@ pub struct Options {
 
 pub struct Agent {
     pub config: Config,
+    config_path: PathBuf,
+    config_stamp: config::Stamp,
     pub provider_name: String,
     pub provider: Arc<dyn Provider>,
     pub root: PathBuf,
@@ -71,16 +78,18 @@ pub struct Agent {
     pub lsp: LspManager,
     pub todos: Vec<TodoItem>,
     pub background: BackgroundTasks,
+    pub shell: PersistentShell,
     pub usage: Usage,
     pub plan_mode: bool,
     pub context: Value,
     pub selection: Option<String>,
     pub quit_requested: bool,
+    session_allow: HashSet<String>,
 }
 
 impl Agent {
     pub fn new(options: &Options) -> Result<Agent, String> {
-        let config = Config::load(&options.config_path)?;
+        let (config, config_stamp) = Config::load_stamped(&options.config_path)?;
         debug_log("config loaded");
         let provider_name = config.default_provider.clone();
         let provider = provider::create(&config, &provider_name)?;
@@ -123,8 +132,11 @@ impl Agent {
         let permissions = PermissionEngine::new(config.clone());
         let mcp = McpManager::new(config.mcp_servers.clone());
         let lsp = LspManager::new(config.lsp_servers.clone());
+        let shell = PersistentShell::new(root.clone());
         let mut agent = Agent {
             config,
+            config_path: options.config_path.clone(),
+            config_stamp,
             provider_name,
             provider,
             root,
@@ -136,15 +148,52 @@ impl Agent {
             lsp,
             todos: Vec::new(),
             background: BackgroundTasks::default(),
+            shell,
             usage: Usage::default(),
             plan_mode: options.plan_mode,
             context,
             selection,
             quit_requested: false,
+            session_allow: HashSet::new(),
         };
         agent.mcp.list_tools();
         debug_log("mcp tools listed");
         Ok(agent)
+    }
+
+    pub fn reload_if_changed(&mut self, tui: &mut Tui) -> bool {
+        let current = config::stamp(&self.config_path);
+        if current == self.config_stamp {
+            return false;
+        }
+        self.config_stamp = current;
+        let reloaded = match Config::load(&self.config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                tui.print_line(&format!("config reload failed: {err}"));
+                return false;
+            }
+        };
+        let previous = std::mem::replace(&mut self.config, reloaded);
+        self.permissions = PermissionEngine::new(self.config.clone());
+        if self.config.provider(&self.provider_name) != previous.provider(&self.provider_name) {
+            match provider::create(&self.config, &self.provider_name) {
+                Ok(provider) => self.provider = provider,
+                Err(err) => tui.print_line(&format!("provider reload failed: {err}")),
+            }
+        }
+        if self.config.mcp_servers != previous.mcp_servers {
+            self.mcp.stop_all();
+            self.mcp = McpManager::new(self.config.mcp_servers.clone());
+            self.mcp.list_tools();
+        }
+        if self.config.lsp_servers != previous.lsp_servers {
+            self.lsp.stop_all();
+            self.lsp = LspManager::new(self.config.lsp_servers.clone());
+        }
+        self.usage.apply_cost(self.provider.model(), &self.config);
+        tui.print_line("config reloaded");
+        true
     }
 
     pub fn switch_provider(&mut self, name: &str) -> Result<(), String> {
@@ -233,18 +282,22 @@ impl Agent {
     }
 
     pub fn build_status(&self) -> String {
+        format!(
+            "agent {} · {}/{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            self.provider_name,
+            self.provider.model(),
+            if self.plan_mode { "PLAN" } else { "exec" }
+        )
+    }
+
+    pub fn build_status_right(&self) -> Vec<String> {
         let mut parts = vec![
-            format!("agent {}", env!("CARGO_PKG_VERSION")),
-            format!("{}/{}", self.provider_name, self.provider.model()),
-            if self.plan_mode {
-                "PLAN".to_owned()
-            } else {
-                "exec".to_owned()
-            },
             format!(
                 "tokens {}/{}",
                 self.usage.input_tokens, self.usage.output_tokens
             ),
+            format!("${:.4}", self.usage.cost),
         ];
         if let Some(bridge) = &self.bridge {
             match bridge.linked {
@@ -261,13 +314,45 @@ impl Agent {
         }
         if !self.todos.is_empty() {
             let done = self.todos.iter().filter(|item| item.done).count();
-            parts.push(format!("todo {done}/{}", self.todos.len()));
+            let mut label = format!("todo {done}/{}", self.todos.len());
+            if let Some(current) = self.todos.iter().find(|item| !item.done) {
+                label.push_str(&format!(": {}", truncate_chars(current.text.trim(), 24)));
+            }
+            parts.push(label);
         }
-        parts.join(" · ")
+        let running = self.background.running_count();
+        if running > 0 {
+            parts.push(format!("bg {running}"));
+        }
+        parts
     }
 
     pub fn update_status(&self, tui: &mut Tui) {
         tui.status = self.build_status();
+        tui.status_plan = self.plan_mode;
+        tui.status_right = self.build_status_right();
+        tui.providers = self
+            .config
+            .providers
+            .iter()
+            .map(|provider| provider.name.clone())
+            .collect();
+    }
+
+    pub fn refresh_sessions(&self, tui: &mut Tui) {
+        tui.sessions = Session::list(&self.root)
+            .into_iter()
+            .take(20)
+            .map(|info| {
+                let detail = format!(
+                    "{} · {} messages · {}",
+                    session::format_time(info.updated),
+                    info.messages,
+                    truncate_chars(info.preview.trim(), 48)
+                );
+                (info.id, detail)
+            })
+            .collect();
     }
 
     pub fn shutdown(&mut self) {
@@ -282,23 +367,47 @@ impl Agent {
         };
         match command {
             SlashCommand::Model(None) => {
-                let mut out = String::new();
-                for provider in &self.config.providers {
-                    let marker = if provider.name == self.provider_name {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let kind = match provider.kind {
-                        crate::config::ProviderKind::Openai => "openai",
-                        crate::config::ProviderKind::Anthropic => "anthropic",
-                    };
-                    out.push_str(&format!(
-                        "{marker} {} ({kind}) {} · {}\n",
-                        provider.name, provider.model, provider.base_url
-                    ));
+                let names: Vec<String> = self
+                    .config
+                    .providers
+                    .iter()
+                    .map(|provider| provider.name.clone())
+                    .collect();
+                if names.is_empty() {
+                    tui.print_line("no providers configured");
+                } else {
+                    let options: Vec<String> = self
+                        .config
+                        .providers
+                        .iter()
+                        .map(|provider| {
+                            let marker = if provider.name == self.provider_name {
+                                "* "
+                            } else {
+                                "  "
+                            };
+                            let kind = match provider.kind {
+                                crate::config::ProviderKind::Openai => "openai",
+                                crate::config::ProviderKind::Anthropic => "anthropic",
+                            };
+                            format!(
+                                "{marker}{} ({kind}) {} · {}",
+                                provider.name, provider.model, provider.base_url
+                            )
+                        })
+                        .collect();
+                    match self.choose(tui, "Model", "Choose a provider", &options) {
+                        Some(index) => match self.switch_provider(&names[index]) {
+                            Ok(()) => tui.print_line(&format!(
+                                "provider: {} ({})",
+                                names[index],
+                                self.provider.model()
+                            )),
+                            Err(err) => tui.print_line(&format!("error: {err}")),
+                        },
+                        None => tui.print_line("provider unchanged"),
+                    }
                 }
-                tui.print_line(out.trim_end());
             }
             SlashCommand::Model(Some(name)) => match self.switch_provider(&name) {
                 Ok(()) => {
@@ -315,12 +424,32 @@ impl Agent {
                 if list.is_empty() {
                     tui.print_line("no sessions");
                 } else {
-                    let mut out = String::from("sessions:\n");
-                    for info in list.iter().take(10) {
-                        out.push_str(&format!("{}  {}\n", info.id, info.preview));
+                    let shown: Vec<_> = list.iter().take(20).collect();
+                    let options: Vec<String> = shown
+                        .iter()
+                        .map(|info| {
+                            format!(
+                                "{} · {} messages · {}",
+                                session::format_time(info.updated),
+                                info.messages,
+                                truncate_chars(info.preview.trim(), 40)
+                            )
+                        })
+                        .collect();
+                    match self.choose(tui, "Resume session", "Choose a session to load", &options) {
+                        Some(index) => {
+                            let id = shown[index].id.clone();
+                            match self.load_session(Some(&id)) {
+                                Ok(()) => tui.print_line(&format!(
+                                    "resumed session {} ({} messages)",
+                                    self.session.id(),
+                                    self.messages.len()
+                                )),
+                                Err(err) => tui.print_line(&format!("error: {err}")),
+                            }
+                        }
+                        None => tui.print_line("no session loaded"),
                     }
-                    out.push_str("use /resume <id>");
-                    tui.print_line(&out);
                 }
             }
             SlashCommand::Resume(Some(id)) => match self.load_session(Some(&id)) {
@@ -350,36 +479,67 @@ impl Agent {
                 if text.trim().is_empty() {
                     tui.print_line("usage: /remember <text>");
                 } else {
-                    let existing = memory::read("notes").unwrap_or_default();
+                    let existing =
+                        memory::read_for(&self.root, Some(memory::Scope::Project), "notes")
+                            .unwrap_or_default();
                     let separator = if existing.is_empty() || existing.ends_with('\n') {
                         ""
                     } else {
                         "\n"
                     };
                     let content = format!("{existing}{separator}- {}\n", text.trim());
-                    match memory::write("notes", &content) {
-                        Ok(()) => tui.print_line("saved to memory note `notes`"),
+                    match memory::write_for(&self.root, memory::Scope::Project, "notes", &content) {
+                        Ok(()) => tui.print_line("saved to project memory note `notes`"),
                         Err(err) => tui.print_line(&format!("error: {err}")),
                     }
                 }
             }
+            SlashCommand::Todos => tui.print_line(&tools::render_todos(&self.todos)),
             SlashCommand::Usage => tui.print_line(&self.usage.summary()),
-            SlashCommand::Help => tui.print_line(slash::help()),
+            SlashCommand::Help => tui.print_line(&slash::help()),
             SlashCommand::Unknown(name) => {
                 tui.print_line(&format!("unknown command /{name}\n{}", slash::help()))
             }
         }
+        self.update_status(tui);
+        self.refresh_sessions(tui);
         true
     }
 
     pub fn run_turn(&mut self, prompt: &str, tui: &mut Tui) -> Result<(), String> {
+        let started = Instant::now();
+        let result = self.run_turn_inner(prompt, tui);
+        tui.clear_phase();
+        self.notify_turn_finished(started.elapsed());
+        self.update_status(tui);
+        self.refresh_sessions(tui);
+        result
+    }
+
+    fn notify_turn_finished(&mut self, elapsed: Duration) {
+        let allowed = self
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.has_permission("notify"))
+            .unwrap_or(false);
+        if !should_notify(elapsed, allowed) {
+            return;
+        }
+        if let Some(bridge) = self.bridge.as_mut() {
+            let _ = bridge.notify("tking-agent", "Turn finished");
+        }
+    }
+
+    fn run_turn_inner(&mut self, prompt: &str, tui: &mut Tui) -> Result<(), String> {
         cancel::reset();
+        self.reload_if_changed(tui);
         let content = quote_selection(prompt, self.selection.as_deref());
         let user_message = Message::user(content);
         self.session.append(&user_message)?;
         self.messages.push(user_message);
         self.maybe_compact(tui);
         for _ in 0..MAX_TURN_STEPS {
+            self.drain_background_events(tui)?;
             let mut specs = tools::specs();
             if self.plan_mode {
                 specs.retain(|spec| is_read_only(&spec.name));
@@ -400,6 +560,7 @@ impl Agent {
                 tools: all_tools,
                 max_tokens: self.config.max_tokens,
             };
+            tui.set_phase("thinking");
             let (text, calls, cancelled) = self.stream_step(&request, tui)?;
             if cancelled {
                 tui.print_line("[cancelled]");
@@ -418,24 +579,30 @@ impl Agent {
             if calls.is_empty() {
                 if self.plan_mode {
                     tui.print_line("[plan mode] accept the plan to execute it");
-                    if tui.confirm("Accept plan and execute?") {
+                    let options = ["Execute plan".to_owned(), "Keep planning".to_owned()];
+                    if self.choose(tui, "Plan ready", "Execute the plan?", &options) == Some(0) {
                         self.plan_mode = false;
-                        return self.run_turn("Proceed with the plan.", tui);
+                        return self.run_turn_inner("Proceed with the plan.", tui);
                     }
                 }
                 return Ok(());
             }
             for call in &calls {
-                let summary = summarize_call(call);
-                tui.print_styled(&format!("● {summary}"), tui.theme.accent);
+                let (label, detail) = render::tool_call_line(&call.name, &call.arguments);
+                let line = if detail.is_empty() {
+                    format!("● {label}")
+                } else {
+                    format!("● {label} · {detail}")
+                };
+                tui.print_styled(&line, tui.theme.accent);
             }
             let outcomes = self.run_calls(&calls, tui);
             if cancel::requested() {
                 tui.print_line("[cancelled]");
                 return Ok(());
             }
-            for (call, outcome) in calls.iter().zip(outcomes) {
-                render_outcome(tui, &outcome);
+            for (call, (outcome, elapsed)) in calls.iter().zip(outcomes) {
+                render_outcome(tui, &call.name, &outcome, elapsed);
                 let mut content = outcome.content;
                 if content.chars().count() > 16_000 {
                     content = content.chars().take(16_000).collect();
@@ -472,6 +639,8 @@ impl Agent {
         let mut streaming = false;
         let mut cancelled = false;
         loop {
+            tui.tick();
+            self.drain_background_events(tui)?;
             if event::poll(Duration::from_millis(20)).unwrap_or(false)
                 && let Ok(Event::Key(key)) = event::read()
                 && key.kind != KeyEventKind::Release
@@ -492,7 +661,10 @@ impl Agent {
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => {
-                    streaming = true;
+                    if !streaming {
+                        streaming = true;
+                        tui.set_phase("streaming");
+                    }
                     tui.stream_chunk(&chunk);
                     text.push_str(&chunk);
                 }
@@ -541,13 +713,15 @@ impl Agent {
         Ok((text, calls, cancelled))
     }
 
-    fn run_calls(&mut self, calls: &[ToolCall], tui: &mut Tui) -> Vec<ToolOutcome> {
-        let mut outcomes: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
-        let mut parallel: Vec<(usize, String)> = Vec::new();
+    fn run_calls(&mut self, calls: &[ToolCall], tui: &mut Tui) -> Vec<(ToolOutcome, Duration)> {
+        let mut outcomes: Vec<Option<(ToolOutcome, Duration)>> =
+            (0..calls.len()).map(|_| None).collect();
+        let mut parallel: Vec<(usize, String, Instant)> = Vec::new();
         for (index, call) in calls.iter().enumerate() {
             if cancel::requested() {
                 break;
             }
+            tui.set_phase("waiting for approval");
             match self.authorize(call, tui) {
                 Ok(()) => {
                     if call.name == "task" {
@@ -555,24 +729,35 @@ impl Agent {
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                         let prompt = args["prompt"].as_str().unwrap_or_default().to_owned();
                         if prompt.trim().is_empty() {
-                            outcomes[index] = Some(ToolOutcome::err("missing `prompt` argument"));
+                            outcomes[index] = Some((
+                                ToolOutcome::err("missing `prompt` argument"),
+                                Duration::ZERO,
+                            ));
                         } else {
-                            parallel.push((index, prompt));
+                            parallel.push((index, prompt, Instant::now()));
                         }
                     } else {
-                        outcomes[index] = Some(self.execute_call(call));
+                        tui.set_phase(&format!("running {}", call.name));
+                        let started = Instant::now();
+                        let outcome = self.execute_call(call, tui);
+                        outcomes[index] = Some((outcome, started.elapsed()));
                     }
                 }
-                Err(reason) => outcomes[index] = Some(ToolOutcome::err(reason)),
+                Err(reason) => {
+                    outcomes[index] = Some((ToolOutcome::err(reason), Duration::ZERO));
+                }
             }
         }
         if !parallel.is_empty() {
+            tui.set_phase("running task");
             let provider = Arc::clone(&self.provider);
             let config = self.config.clone();
             let root = self.root.clone();
             let (tx, rx) = mpsc::channel();
             let total = parallel.len();
-            for (index, prompt) in parallel {
+            let mut starts: HashMap<usize, Instant> = HashMap::new();
+            for (index, prompt, started) in parallel {
+                starts.insert(index, started);
                 let provider = Arc::clone(&provider);
                 let config = config.clone();
                 let root = root.clone();
@@ -587,12 +772,18 @@ impl Agent {
             }
             let mut received = 0;
             while received < total {
+                tui.tick();
+                let _ = self.drain_background_events(tui);
                 if cancel::poll() {
                     break;
                 }
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok((index, outcome)) => {
-                        outcomes[index] = Some(outcome);
+                        let elapsed = starts
+                            .get(&index)
+                            .map(|start| start.elapsed())
+                            .unwrap_or_default();
+                        outcomes[index] = Some((outcome, elapsed));
                         received += 1;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -602,8 +793,23 @@ impl Agent {
         }
         outcomes
             .into_iter()
-            .map(|outcome| outcome.unwrap_or_else(|| ToolOutcome::err("cancelled")))
+            .map(|outcome| {
+                outcome.unwrap_or_else(|| (ToolOutcome::err("cancelled"), Duration::ZERO))
+            })
             .collect()
+    }
+
+    fn choose(
+        &mut self,
+        tui: &mut Tui,
+        title: &str,
+        message: &str,
+        options: &[String],
+    ) -> Option<usize> {
+        tui.set_phase("waiting for approval");
+        let result = tui.choose(title, message, options);
+        tui.clear_phase();
+        result
     }
 
     fn authorize(&mut self, call: &ToolCall, tui: &mut Tui) -> Result<(), String> {
@@ -617,30 +823,37 @@ impl Agent {
             Policy::Allow => Ok(()),
             Policy::Deny => Err(format!("permission denied by config: `{}`", call.name)),
             Policy::Ask => {
-                let summary = format!(
-                    "Allow `{}`?\n{}",
-                    call.name,
-                    truncate_chars(&call.arguments, 500)
-                );
-                let confirmed = if let Some(bridge) = self.bridge.as_mut() {
-                    match bridge.dialog_confirm("Agent permission", &summary) {
-                        Ok(value) => value,
-                        Err(_) => tui.confirm(&format!("{} Allow?", summary.replace('\n', " "))),
-                    }
+                if self.session_allow.contains(&call.name) {
+                    return Ok(());
+                }
+                let (label, detail) = render::tool_call_line(&call.name, &call.arguments);
+                let message = if detail.is_empty() {
+                    format!("Allow `{label}`?")
                 } else {
-                    tui.confirm(&summary.replace('\n', " "))
+                    format!("Allow `{label}`?\n{detail}")
                 };
-                if confirmed {
-                    Ok(())
-                } else {
-                    Err(format!("permission denied by user: `{}`", call.name))
+                let options = [
+                    "Allow once".to_owned(),
+                    "Allow for session".to_owned(),
+                    "Deny".to_owned(),
+                ];
+                match self.choose(tui, "Agent permission", &message, &options) {
+                    Some(0) => Ok(()),
+                    Some(1) => {
+                        self.session_allow.insert(call.name.clone());
+                        Ok(())
+                    }
+                    _ => Err(format!("permission denied by user: `{}`", call.name)),
                 }
             }
         }
     }
 
-    fn execute_call(&mut self, call: &ToolCall) -> ToolOutcome {
+    fn execute_call(&mut self, call: &ToolCall, tui: &mut Tui) -> ToolOutcome {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        if call.name == "ask_user" {
+            return self.ask_user(&args, tui);
+        }
         if call.name == "lsp_diagnostics" {
             let Some(path) = args["path"].as_str() else {
                 return ToolOutcome::err("missing `path` argument");
@@ -659,12 +872,15 @@ impl Agent {
             };
         }
         let outcome = {
+            let mut tick = || tui.tick();
             let mut ctx = ToolContext {
                 root: self.root.clone(),
                 config: &self.config,
                 bridge: self.bridge.as_mut(),
                 todos: &mut self.todos,
                 background: &mut self.background,
+                shell: &mut self.shell,
+                tick: Some(&mut tick),
                 interactive: true,
             };
             tools::execute(&call.name, &args, &mut ctx)
@@ -681,34 +897,192 @@ impl Agent {
         outcome
     }
 
-    fn maybe_compact(&mut self, tui: &mut Tui) {
-        let total: u64 = self
-            .messages
-            .iter()
-            .map(|message| {
-                estimate_tokens(&message.content)
-                    + message
-                        .tool_calls
-                        .iter()
-                        .map(|call| estimate_tokens(&call.name) + estimate_tokens(&call.arguments))
-                        .sum::<u64>()
+    fn ask_user(&mut self, args: &Value, tui: &mut Tui) -> ToolOutcome {
+        let question = args["question"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if question.is_empty() {
+            return ToolOutcome::err("missing `question` argument");
+        }
+        let options: Vec<String> = args["options"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
             })
-            .sum();
-        if total < COMPACT_TOKEN_LIMIT || self.messages.len() <= 8 {
+            .unwrap_or_default();
+        let allow_free = args["allow_free_text"].as_bool().unwrap_or(true);
+        if options.is_empty() {
+            return match tui.ask_text(&question) {
+                Some(answer) => ToolOutcome::ok(answer),
+                None => ToolOutcome::err("user cancelled"),
+            };
+        }
+        let mut choices = options.clone();
+        if allow_free {
+            choices.push("Other…".to_owned());
+        }
+        match self.choose(tui, "Question", &question, &choices) {
+            Some(index) if index < options.len() => ToolOutcome::ok(options[index].clone()),
+            Some(_) => match tui.ask_text("Your answer") {
+                Some(answer) => ToolOutcome::ok(answer),
+                None => ToolOutcome::err("user cancelled"),
+            },
+            None => ToolOutcome::err("user cancelled"),
+        }
+    }
+
+    fn context_window(&self) -> u64 {
+        self.config
+            .provider(&self.provider_name)
+            .and_then(|provider| provider.context_window)
+            .map(u64::from)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    }
+
+    fn drain_background_events(&mut self, tui: &mut Tui) -> Result<(), String> {
+        for event in self.background.drain_finished() {
+            let content = format!(
+                "[background task {} finished: {}]\n{}",
+                event.id, event.status, event.tail
+            );
+            tui.print_styled(&content, tui.theme.dim);
+            let message = Message::user(content);
+            self.session.append(&message)?;
+            self.messages.push(message);
+        }
+        Ok(())
+    }
+
+    fn maybe_compact(&mut self, tui: &mut Tui) {
+        let window = self.context_window();
+        let compact_at = self
+            .config
+            .compact_at
+            .unwrap_or(DEFAULT_COMPACT_AT)
+            .clamp(0.1, 0.95);
+        let threshold = (window as f64 * compact_at) as u64;
+        let total: u64 = self.messages.iter().map(estimate_message).sum();
+        if total < threshold || self.messages.len() <= MIN_COMPACT_KEEP {
             return;
         }
-        let mut cut = self.messages.len() - 8;
+        let keep_budget = ((window as f64 * 0.25) as u64).max(1);
+        let mut kept = 0usize;
+        let mut kept_tokens = 0u64;
+        let mut cut = self.messages.len();
+        while cut > 0 {
+            let tokens = estimate_message(&self.messages[cut - 1]);
+            if kept >= MIN_COMPACT_KEEP && kept_tokens + tokens > keep_budget {
+                break;
+            }
+            kept += 1;
+            kept_tokens += tokens;
+            cut -= 1;
+        }
+        let original_cut = cut;
         while cut < self.messages.len() && self.messages[cut].role != "user" {
             cut += 1;
         }
-        if cut >= self.messages.len() || cut == 0 {
+        if cut >= self.messages.len() {
+            let mut back = original_cut;
+            while back > 0 && self.messages[back].role != "user" {
+                back -= 1;
+            }
+            if back == 0 || self.messages[back].role != "user" {
+                return;
+            }
+            cut = back;
+        }
+        if cut == 0 {
             return;
         }
-        let summary = summarize_messages(&self.messages[..cut]);
+        let old = self.messages[..cut].to_vec();
+        let summary = match self.summarize_with_model(&old, tui) {
+            SummaryOutcome::Summary(text) => text,
+            SummaryOutcome::Cancelled => {
+                tui.print_line("[compaction cancelled]");
+                return;
+            }
+            SummaryOutcome::Failed => summarize_messages(&old),
+        };
         let keep = self.messages[cut..].to_vec();
         self.messages = vec![Message::system(summary)];
         self.messages.extend(keep);
+        if let Err(err) = self.session.rewrite(&self.messages) {
+            tui.print_line(&format!("session save failed: {err}"));
+        }
         tui.print_line(&format!("[compacted {cut} earlier messages]"));
+    }
+
+    fn summarize_with_model(&mut self, messages: &[Message], tui: &mut Tui) -> SummaryOutcome {
+        let mut input = Vec::with_capacity(messages.len() + 1);
+        input.push(Message::system(
+            "You summarize earlier conversation for an ongoing coding session. Keep file paths, decisions, commands, errors and open tasks. Reply with a concise summary only.",
+        ));
+        input.extend(messages.iter().cloned());
+        let request = Request {
+            model: self.provider.model().to_owned(),
+            messages: input,
+            tools: Vec::new(),
+            max_tokens: self.config.max_tokens,
+        };
+        let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
+        let provider = Arc::clone(&self.provider);
+        let request_clone = request.clone();
+        let handle = thread::spawn(move || {
+            let result = provider.stream(&request_clone, &mut |event| {
+                let _ = tx.send(Ok(event));
+            });
+            if let Err(err) = result {
+                let _ = tx.send(Err(err));
+            }
+        });
+        tui.set_phase("compacting");
+        let mut text = String::new();
+        let mut cancelled = false;
+        let mut failed = false;
+        loop {
+            tui.tick();
+            if event::poll(Duration::from_millis(20)).unwrap_or(false)
+                && let Ok(Event::Key(key)) = event::read()
+                && key.kind != KeyEventKind::Release
+                && key.code == KeyCode::Esc
+            {
+                cancelled = true;
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(StreamEvent::Text(chunk))) => text.push_str(&chunk),
+                Ok(Ok(StreamEvent::Usage { input, output })) => {
+                    self.usage.add(input, output);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {
+                    failed = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        tui.clear_phase();
+        if cancelled {
+            return SummaryOutcome::Cancelled;
+        }
+        let _ = handle.join();
+        let text = text.trim();
+        if failed || text.is_empty() {
+            return SummaryOutcome::Failed;
+        }
+        SummaryOutcome::Summary(format!(
+            "Summary of earlier conversation: {}",
+            truncate_chars(text, 6000)
+        ))
     }
 
     fn system_prompt(&self) -> String {
@@ -724,6 +1098,11 @@ impl Agent {
                 "Plan mode is ON: only read-only tools are available. Inspect the workspace and reply with a concrete step-by-step plan; do not claim to have changed files.\n",
             );
         }
+        let instructions = instructions::prompt_section(&instructions::load(&self.root));
+        if !instructions.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&instructions);
+        }
         let skills = skills::list();
         if !skills.is_empty() {
             prompt.push_str("\nAvailable skills (load one with the skill tool):\n");
@@ -731,9 +1110,9 @@ impl Agent {
                 prompt.push_str(&format!("- {}: {}\n", skill.name, skill.description));
             }
         }
-        let notes = memory::list();
-        if !notes.is_empty() {
-            prompt.push_str(&format!("\nMemory notes available: {}\n", notes.join(", ")));
+        let memory = memory::prompt_section(&self.root);
+        if !memory.is_empty() {
+            prompt.push_str(&memory);
         }
         prompt.push('\n');
         prompt.push_str(&format_context(
@@ -747,7 +1126,15 @@ impl Agent {
 pub fn is_read_only(name: &str) -> bool {
     matches!(
         name,
-        "read" | "glob" | "grep" | "skill" | "memory" | "todo" | "lsp_diagnostics" | "bash_output"
+        "read"
+            | "glob"
+            | "grep"
+            | "skill"
+            | "memory"
+            | "todo"
+            | "lsp_diagnostics"
+            | "bash_output"
+            | "ask_user"
     )
 }
 
@@ -851,23 +1238,41 @@ fn summarize_messages(messages: &[Message]) -> String {
     truncate_chars(&out, 4000)
 }
 
-fn summarize_call(call: &ToolCall) -> String {
-    format!("{}({})", call.name, truncate_chars(&call.arguments, 120))
+fn estimate_message(message: &Message) -> u64 {
+    estimate_tokens(&message.content)
+        + message
+            .tool_calls
+            .iter()
+            .map(|call| estimate_tokens(&call.name) + estimate_tokens(&call.arguments))
+            .sum::<u64>()
 }
 
-fn render_outcome(tui: &mut Tui, outcome: &ToolOutcome) {
+enum SummaryOutcome {
+    Summary(String),
+    Cancelled,
+    Failed,
+}
+
+pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
+    bridge_notify && elapsed >= NOTIFY_AFTER
+}
+
+fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Duration) {
     let color = if outcome.is_error {
         tui.theme.error
     } else {
         tui.theme.dim
     };
-    let text = truncate_lines(&outcome.content, 14, 1600);
-    let indented = text
-        .lines()
-        .map(|line| format!("  {line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    tui.print_styled(&indented, color);
+    let (icon, header, preview) = render::tool_result_lines(name, outcome, elapsed);
+    tui.print_styled(&format!("  {icon} {header}"), color);
+    if !preview.is_empty() {
+        let indented = preview
+            .iter()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tui.print_styled(&indented, color);
+    }
 }
 
 pub fn truncate_chars(text: &str, limit: usize) -> String {
@@ -879,47 +1284,26 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
-fn truncate_lines(text: &str, max_lines: usize, max_chars: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: String = lines
-        .iter()
-        .take(max_lines)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
-    if lines.len() > max_lines {
-        out.push_str(&format!("\n… ({} more lines)", lines.len() - max_lines));
-    }
-    truncate_chars(&out, max_chars)
-}
-
 pub fn welcome(agent: &Agent) -> String {
-    let mut out = format!(
-        "Agent {} · {}/{}\nroot: {}\n",
+    let pane = match &agent.bridge {
+        Some(bridge) => format!(
+            "{} (bridge on)",
+            bridge
+                .linked
+                .map(|pane| pane.to_string())
+                .unwrap_or_else(|| "focused".to_owned())
+        ),
+        None => "off (standalone)".to_owned(),
+    };
+    format!(
+        "Agent {} · {}/{}\nroot: {}\npane: {}\nmode: {}\nEnter send · Shift+Enter newline · Esc cancel · Ctrl+C quit · /help commands",
         env!("CARGO_PKG_VERSION"),
         agent.provider_name,
         agent.provider.model(),
-        agent.root.display()
-    );
-    match &agent.bridge {
-        Some(bridge) => {
-            out.push_str(&format!(
-                "linked pane: {} (bridge on)\npermissions: {}\n",
-                bridge
-                    .linked
-                    .map(|pane| pane.to_string())
-                    .unwrap_or_else(|| "focused".to_owned()),
-                if bridge.permissions.is_empty() {
-                    "none".to_owned()
-                } else {
-                    bridge.permissions.join(", ")
-                }
-            ));
-        }
-        None => out.push_str("bridge: off (standalone)\n"),
-    }
-    out.push_str("Enter send · Shift+Enter newline · Esc cancel · Ctrl+C quit · /help commands");
-    out
+        agent.root.display(),
+        pane,
+        if agent.plan_mode { "plan" } else { "exec" },
+    )
 }
 
 pub fn input_action_name(action: &InputAction) -> &'static str {
@@ -971,9 +1355,29 @@ mod tests {
     fn read_only_tools_are_identified() {
         assert!(is_read_only("read"));
         assert!(is_read_only("glob"));
+        assert!(is_read_only("ask_user"));
         assert!(!is_read_only("write"));
         assert!(!is_read_only("shell"));
         assert!(!is_read_only("mcp__x__y"));
+    }
+
+    #[test]
+    fn notify_only_after_a_long_turn_with_permission() {
+        assert!(should_notify(Duration::from_secs(16), true));
+        assert!(!should_notify(Duration::from_secs(16), false));
+        assert!(!should_notify(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn message_tokens_count_content_and_tool_calls() {
+        let mut message = Message::user("hello");
+        let plain = estimate_message(&message);
+        message.tool_calls.push(ToolCall {
+            id: "c1".to_owned(),
+            name: "read".to_owned(),
+            arguments: "{\"path\":\"src/lib.rs\"}".to_owned(),
+        });
+        assert!(estimate_message(&message) > plain);
     }
 
     #[test]

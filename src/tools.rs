@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,46 @@ struct BgTask {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     status: Option<String>,
+    notified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BgEvent {
+    pub id: u64,
+    pub status: String,
+    pub tail: String,
+}
+
+fn exit_label(status: &std::process::ExitStatus) -> String {
+    if status.success() {
+        "exited 0".to_owned()
+    } else {
+        format!("exited {}", status.code().unwrap_or(-1))
+    }
+}
+
+fn task_text(task: &BgTask) -> String {
+    let out = decode_output(
+        &task
+            .stdout
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default(),
+    );
+    let err = decode_output(
+        &task
+            .stderr
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default(),
+    );
+    if err.is_empty() {
+        out
+    } else if out.is_empty() {
+        err
+    } else {
+        format!("{out}{err}")
+    }
 }
 
 impl BackgroundTasks {
@@ -82,6 +122,7 @@ impl BackgroundTasks {
                 stdout,
                 stderr,
                 status: None,
+                notified: false,
             },
         );
         Ok(id)
@@ -95,33 +136,9 @@ impl BackgroundTasks {
         if task.status.is_none()
             && let Ok(Some(status)) = task.child.try_wait()
         {
-            task.status = Some(if status.success() {
-                "exited 0".to_owned()
-            } else {
-                format!("exited {}", status.code().unwrap_or(-1))
-            });
+            task.status = Some(exit_label(&status));
         }
-        let out = decode_output(
-            &task
-                .stdout
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default(),
-        );
-        let err = decode_output(
-            &task
-                .stderr
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default(),
-        );
-        let text = if err.is_empty() {
-            out
-        } else if out.is_empty() {
-            err
-        } else {
-            format!("{out}{err}")
-        };
+        let text = task_text(task);
         let status = task.status.clone().unwrap_or_else(|| "running".to_owned());
         Ok(format!("status: {status}\n{text}"))
     }
@@ -143,6 +160,42 @@ impl BackgroundTasks {
             }
         }
     }
+
+    pub fn running_count(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|task| task.status.is_none())
+            .count()
+    }
+
+    pub fn drain_finished(&mut self) -> Vec<BgEvent> {
+        let mut events = Vec::new();
+        for (id, task) in self.tasks.iter_mut() {
+            if task.notified {
+                continue;
+            }
+            if task.status.is_none()
+                && let Ok(Some(status)) = task.child.try_wait()
+            {
+                task.status = Some(exit_label(&status));
+            }
+            let Some(status) = task.status.clone() else {
+                continue;
+            };
+            task.notified = true;
+            if status == "killed" {
+                continue;
+            }
+            let tail = tail_chars(&task_text(task), 400);
+            events.push(BgEvent {
+                id: *id,
+                status,
+                tail,
+            });
+        }
+        events.sort_by_key(|event| event.id);
+        events
+    }
 }
 
 fn kill_tree(child: &mut Child) {
@@ -157,11 +210,49 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn decode_output(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => decode_codepage(bytes, windows::Win32::Globalization::CP_OEMCP),
+fn encode_command(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code < 0x80 {
+            out.push(code as u8);
+        } else if (0x0410..=0x042F).contains(&code) {
+            out.push(0x80 + (code - 0x0410) as u8);
+        } else if (0x0430..=0x043F).contains(&code) {
+            out.push(0xA0 + (code - 0x0430) as u8);
+        } else if (0x0440..=0x044F).contains(&code) {
+            out.push(0xE0 + (code - 0x0440) as u8);
+        } else if ch == 'Ё' {
+            out.push(0xF0);
+        } else if ch == 'ё' {
+            out.push(0xF1);
+        } else {
+            out.push(b'?');
+        }
     }
+    out
+}
+
+fn clean_output(bytes: &[u8]) -> String {
+    decode_output(bytes).replace(SHELL_PROMPT, "")
+}
+
+fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for (index, line) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match std::str::from_utf8(line) {
+            Ok(text) => out.push_str(text),
+            Err(_) => out.push_str(&decode_codepage(line, 866)),
+        }
+    }
+    out
 }
 
 fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
@@ -206,12 +297,238 @@ fn shell_command(root: &Path, command: &str) -> Command {
     cmd
 }
 
+const SHELL_OUTPUT_LIMIT: usize = 4_000_000;
+const SHELL_PROMPT: &str = "__TK_PROMPT__";
+
+struct ShellProcess {
+    child: Child,
+    stdin: ChildStdin,
+    output: Arc<Mutex<Vec<u8>>>,
+    pid: u32,
+}
+
+pub struct PersistentShell {
+    root: PathBuf,
+    inner: Option<ShellProcess>,
+    counter: u64,
+}
+
+impl PersistentShell {
+    pub fn new(root: PathBuf) -> PersistentShell {
+        PersistentShell {
+            root,
+            inner: None,
+            counter: 0,
+        }
+    }
+
+    fn start(&self) -> Result<ShellProcess, String> {
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new("cmd")
+            .args([
+                "/Q",
+                "/D",
+                "/V:ON",
+                "/K",
+                "chcp 866>nul & prompt __TK_PROMPT__",
+            ])
+            .current_dir(&self.root)
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("cannot start command: {err}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "shell has no stdin".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "shell has no stdout".to_owned())?;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        spawn_shell_reader(stdout, Arc::clone(&output));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ready = output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .windows(SHELL_PROMPT.len())
+                .any(|window| window == SHELL_PROMPT.as_bytes());
+            if ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ShellProcess {
+            pid: child.id(),
+            child,
+            stdin,
+            output,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(mut process) = self.inner.take() {
+            kill_tree(&mut process.child);
+        }
+    }
+
+    pub fn run(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+        tick: &mut dyn FnMut(),
+    ) -> Result<String, String> {
+        if self.inner.is_none() {
+            self.inner = Some(self.start()?);
+        }
+        self.counter += 1;
+        let pid = self.inner.as_ref().map(|process| process.pid).unwrap_or(0);
+        let marker = format!("__TK_END_{pid}_{}__", self.counter);
+        let single_line = command.replace("\r\n", " & ").replace('\n', " & ");
+        let command_line = format!("{single_line} 2>&1\r\n");
+        let marker_line = format!("echo {marker}!ERRORLEVEL!\r\n");
+        let write_failed = {
+            let process = self.inner.as_mut().expect("shell started");
+            process
+                .stdin
+                .write_all(&encode_command(&command_line))
+                .and_then(|_| process.stdin.write_all(&encode_command(&marker_line)))
+                .and_then(|_| process.stdin.flush())
+                .is_err()
+        };
+        if write_failed {
+            self.reset();
+            return Err("shell pipe closed; shell restarted".to_owned());
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let parsed = {
+                let process = self.inner.as_ref().expect("shell started");
+                let guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
+                find_marker(&guard, marker.as_bytes())
+            };
+            if let Some((code, start, consumed)) = parsed {
+                let bytes = {
+                    let process = self.inner.as_mut().expect("shell started");
+                    let mut guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
+                    let take = consumed.min(guard.len());
+                    let out = guard[..start.min(take)].to_vec();
+                    guard.drain(..take);
+                    out
+                };
+                let text = clean_output(&bytes);
+                return Ok(format!(
+                    "exit: {code}\n{}",
+                    tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            if cancel() {
+                self.reset();
+                return Err("cancelled".to_owned());
+            }
+            if Instant::now() >= deadline {
+                let bytes = self
+                    .inner
+                    .as_ref()
+                    .map(|process| {
+                        process
+                            .output
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                self.reset();
+                let text = clean_output(&bytes);
+                return Ok(format!(
+                    "timed out after {} ms\nexit: -1\n{}",
+                    timeout.as_millis(),
+                    tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            let exited = self
+                .inner
+                .as_mut()
+                .and_then(|process| process.child.try_wait().ok().flatten());
+            if let Some(status) = exited {
+                thread::sleep(Duration::from_millis(20));
+                let (bytes, marker_found) = {
+                    let process = self.inner.as_ref().expect("shell started");
+                    let guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.clone(), find_marker(&guard, marker.as_bytes()))
+                };
+                if let Some((code, start, _)) = marker_found {
+                    self.reset();
+                    let text = clean_output(&bytes[..start.min(bytes.len())]);
+                    return Ok(format!(
+                        "exit: {code}\n{}",
+                        tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
+                    ));
+                }
+                self.reset();
+                let text = clean_output(&bytes);
+                return Ok(format!(
+                    "exit: {}\n{}",
+                    status.code().unwrap_or(-1),
+                    tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            tick();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for PersistentShell {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+fn spawn_shell_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<Vec<u8>>>) {
+    thread::spawn(move || {
+        let mut buffer = [0u8; 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if let Ok(mut guard) = output.lock()
+                        && guard.len() < SHELL_OUTPUT_LIMIT
+                    {
+                        let room = SHELL_OUTPUT_LIMIT - guard.len();
+                        guard.extend_from_slice(&buffer[..read.min(room)]);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn find_marker(buffer: &[u8], marker: &[u8]) -> Option<(i32, usize, usize)> {
+    let position = buffer.windows(marker.len()).position(|w| w == marker)?;
+    let after = position + marker.len();
+    let newline = buffer[after..].iter().position(|&byte| byte == b'\n')?;
+    let digits = &buffer[after..after + newline];
+    let code = std::str::from_utf8(digits)
+        .ok()
+        .map(|text| text.trim())
+        .and_then(|text| text.parse::<i32>().ok())
+        .unwrap_or(0);
+    Some((code, position, after + newline + 1))
+}
+
 pub struct ToolContext<'a> {
     pub root: PathBuf,
     pub config: &'a Config,
     pub bridge: Option<&'a mut Bridge>,
     pub todos: &'a mut Vec<TodoItem>,
     pub background: &'a mut BackgroundTasks,
+    pub shell: &'a mut PersistentShell,
+    pub tick: Option<&'a mut dyn FnMut()>,
     pub interactive: bool,
 }
 
@@ -232,7 +549,7 @@ fn execute_inner(name: &str, args: &Value, ctx: &mut ToolContext<'_>) -> Result<
         "shell" => tool_shell(args, ctx),
         "todo" => tool_todo(args, ctx),
         "skill" => tool_skill(args),
-        "memory" => tool_memory(args),
+        "memory" => tool_memory(args, ctx),
         "bash_output" => tool_bash_output(args, ctx),
         "bash_kill" => tool_bash_kill(args, ctx),
         other => Err(format!("unknown tool `{other}`")),
@@ -318,15 +635,20 @@ fn tool_read(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> 
 fn tool_write(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
     let path = resolve(&ctx.root, &arg_str(args, "path")?)?;
     let content = arg_str(args, "content")?;
+    let old_lines = fs::read_to_string(&path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     }
     fs::write(&path, &content).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     Ok(format!(
-        "wrote {} bytes to {}",
+        "wrote {} bytes to {} (+{} -{})",
         content.len(),
-        display_relative(&ctx.root, &path)
+        display_relative(&ctx.root, &path),
+        content.lines().count(),
+        old_lines
     ))
 }
 
@@ -352,7 +674,12 @@ fn tool_edit(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> 
         text.replacen(&old, &new, 1)
     };
     fs::write(&path, updated).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
-    Ok(format!("edited {}", display_relative(&ctx.root, &path)))
+    Ok(format!(
+        "edited {} (+{} -{})",
+        display_relative(&ctx.root, &path),
+        new.lines().count(),
+        old.lines().count()
+    ))
 }
 
 fn display_relative(root: &Path, path: &Path) -> String {
@@ -556,115 +883,27 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
     let timeout_ms = args
         .get("timeout_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(30_000)
+        .unwrap_or(ctx.config.shell_timeout_ms)
         .clamp(1_000, 600_000);
-    run_shell_blocking(
-        &ctx.root,
+    let interactive = ctx.interactive;
+    let cancel_fn = move || {
+        if interactive {
+            cancel::poll()
+        } else {
+            cancel::requested()
+        }
+    };
+    let mut idle = || {};
+    let tick: &mut dyn FnMut() = match ctx.tick.as_deref_mut() {
+        Some(tick) => tick,
+        None => &mut idle,
+    };
+    ctx.shell.run(
         &command,
         Duration::from_millis(timeout_ms),
-        ctx.interactive,
+        &cancel_fn,
+        tick,
     )
-}
-
-fn run_shell_blocking(
-    root: &Path,
-    command: &str,
-    timeout: Duration,
-    interactive: bool,
-) -> Result<String, String> {
-    let mut child = shell_command(root, command)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("cannot start command: {err}"))?;
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let mut readers = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let sink = Arc::clone(&output);
-        readers.push(thread::spawn(move || {
-            let _ = std::io::copy(&mut stdout.take(4_000_000), &mut Sink::new(sink));
-        }));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let sink = Arc::clone(&errors);
-        readers.push(thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr.take(4_000_000), &mut Sink::new(sink));
-        }));
-    }
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let status = loop {
-        match child.try_wait().map_err(|err| err.to_string())? {
-            Some(status) => break status,
-            None => {
-                let stop = if interactive {
-                    cancel::poll()
-                } else {
-                    cancel::requested()
-                };
-                if stop {
-                    cancelled = true;
-                    kill_tree(&mut child);
-                    break child.wait().map_err(|err| err.to_string())?;
-                }
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    kill_tree(&mut child);
-                    break child.wait().map_err(|err| err.to_string())?;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    for reader in readers {
-        let _ = reader.join();
-    }
-    if cancelled {
-        return Err("cancelled".to_owned());
-    }
-    let out = decode_output(&output.lock().map(|guard| guard.clone()).unwrap_or_default());
-    let err = decode_output(&errors.lock().map(|guard| guard.clone()).unwrap_or_default());
-    let text = if err.is_empty() {
-        out
-    } else if out.is_empty() {
-        err
-    } else {
-        format!("{out}{err}")
-    };
-    let mut result = format!(
-        "exit: {}\n{}",
-        status.code().unwrap_or(-1),
-        tail_chars(&text, 16_000)
-    );
-    if timed_out {
-        result = format!("timed out after {} ms\n{result}", timeout.as_millis());
-    }
-    Ok(result)
-}
-
-struct Sink {
-    output: Arc<Mutex<Vec<u8>>>,
-}
-
-impl Sink {
-    fn new(output: Arc<Mutex<Vec<u8>>>) -> Sink {
-        Sink { output }
-    }
-}
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut guard) = self.output.lock() {
-            guard.extend_from_slice(buf);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 fn tail_chars(text: &str, limit: usize) -> String {
@@ -732,26 +971,36 @@ fn tool_skill(args: &Value) -> Result<String, String> {
     }
 }
 
-fn tool_memory(args: &Value) -> Result<String, String> {
+fn tool_memory(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
     let action = arg_str(args, "action")?;
+    let scope_arg = args.get("scope").and_then(Value::as_str);
     match action.as_str() {
         "list" => {
-            let list = memory::list();
+            let list = memory::list_for(&ctx.root);
             if list.is_empty() {
                 Ok("no notes".to_owned())
             } else {
-                Ok(list.join("\n"))
+                Ok(list
+                    .into_iter()
+                    .map(|note| format!("{}/{}", note.scope.label(), note.name))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
             }
         }
         "read" => {
             let name = arg_str(args, "name")?;
-            memory::read(&name)
+            let scope = scope_arg.map(memory::Scope::parse).transpose()?;
+            memory::read_for(&ctx.root, scope, &name)
         }
         "write" => {
             let name = arg_str(args, "name")?;
             let content = arg_str(args, "content")?;
-            memory::write(&name, &content)?;
-            Ok(format!("saved note `{name}`"))
+            let scope = match scope_arg {
+                Some(text) => memory::Scope::parse(text)?,
+                None => memory::Scope::Project,
+            };
+            memory::write_for(&ctx.root, scope, &name, &content)?;
+            Ok(format!("saved {} note `{name}`", scope.label()))
         }
         other => Err(format!("unknown memory action `{other}`")),
     }
@@ -888,15 +1137,29 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory".to_owned(),
-            description: "List, read or write durable memory notes.".to_owned(),
+            description: "List, read or write durable memory notes; scope is project (default) or global.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "read", "write"]},
                     "name": {"type": "string"},
-                    "content": {"type": "string"}
+                    "content": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["project", "global"]}
                 },
                 "required": ["action"]
+            }),
+        },
+        ToolSpec {
+            name: "ask_user".to_owned(),
+            description: "Ask the user a question; optionally offer choices and allow a free-text answer.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                    "allow_free_text": {"type": "boolean"}
+                },
+                "required": ["question"]
             }),
         },
         ToolSpec {
@@ -946,6 +1209,7 @@ mod tests {
         config: &'a Config,
         todos: &'a mut Vec<TodoItem>,
         background: &'a mut BackgroundTasks,
+        shell: &'a mut PersistentShell,
     ) -> ToolContext<'a> {
         ToolContext {
             root: root.to_path_buf(),
@@ -953,6 +1217,8 @@ mod tests {
             bridge: None,
             todos,
             background,
+            shell,
+            tick: None,
             interactive: false,
         }
     }
@@ -969,13 +1235,97 @@ mod tests {
     #[test]
     fn shell_output_has_no_replacement_characters() {
         let root = temp_root("codepage");
-        let result =
-            run_shell_blocking(&root, "echo привет", Duration::from_secs(10), false).unwrap();
+        let mut shell = PersistentShell::new(root.clone());
+        let result = shell
+            .run(
+                "echo привет",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
         assert!(result.contains("привет"), "{result}");
-        let result =
-            run_shell_blocking(&root, "nonexistent_cmd_xyz", Duration::from_secs(10), false)
-                .unwrap();
+        let result = shell
+            .run(
+                "nonexistent_cmd_xyz",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
         assert!(!result.contains('\u{fffd}'), "{result}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_keeps_cd_and_reports_exit_code() {
+        let root = temp_root("persist");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let mut shell = PersistentShell::new(root.clone());
+        let first = shell
+            .run("cd sub", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(first.contains("exit: 0"), "{first}");
+        let second = shell
+            .run("cd", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(second.contains("sub"), "{second}");
+        let failed = shell
+            .run("exit /b 7", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(failed.contains("exit: 7"), "{failed}");
+        let alive = shell
+            .run(
+                "echo still-here",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(alive.contains("still-here"), "{alive}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_timeout_recreates_the_shell() {
+        let root = temp_root("timeout");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let mut shell = PersistentShell::new(root.clone());
+        let before = shell
+            .run("cd sub", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(before.contains("exit: 0"));
+        let timed_out = shell
+            .run(
+                "ping -n 20 127.0.0.1 >nul",
+                Duration::from_millis(500),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        let after = shell
+            .run("cd", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(
+            !after.contains("sub"),
+            "a new shell starts in the project root: {after}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_cancel_returns_error_and_resets() {
+        let root = temp_root("cancel");
+        let mut shell = PersistentShell::new(root.clone());
+        let result = shell.run(
+            "ping -n 20 127.0.0.1 >nul",
+            Duration::from_secs(30),
+            &|| true,
+            &mut || {},
+        );
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert!(shell.inner.is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -994,7 +1344,8 @@ mod tests {
         let config = Config::default();
         let mut todos = Vec::new();
         let mut background = BackgroundTasks::default();
-        let mut ctx = context(&root, &config, &mut todos, &mut background);
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
         assert!(
             !execute(
                 "write",
@@ -1030,7 +1381,8 @@ mod tests {
         let config = Config::default();
         let mut todos = Vec::new();
         let mut background = BackgroundTasks::default();
-        let mut ctx = context(&root, &config, &mut todos, &mut background);
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
         execute(
             "write",
             &json!({"path": "a.txt", "content": "x x"}),
@@ -1060,14 +1412,35 @@ mod tests {
         let config = Config::default();
         let mut todos = Vec::new();
         let mut background = BackgroundTasks::default();
-        let mut ctx = context(&root, &config, &mut todos, &mut background);
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
         let result = execute(
             "todo",
             &json!({"items": [{"text": "first"}, {"text": "second", "done": true}]}),
             &mut ctx,
         );
         assert_eq!(result.content, "[ ] first\n[x] second");
+        let written = execute(
+            "memory",
+            &json!({"action": "write", "name": "note1", "content": "project fact"}),
+            &mut ctx,
+        );
+        assert!(!written.is_error, "{}", written.content);
+        assert!(written.content.contains("project"));
+        let read = execute(
+            "memory",
+            &json!({"action": "read", "name": "note1"}),
+            &mut ctx,
+        );
+        assert_eq!(read.content, "project fact");
+        let listed = execute("memory", &json!({"action": "list"}), &mut ctx);
+        assert!(
+            listed.content.contains("project/note1"),
+            "{}",
+            listed.content
+        );
         assert_eq!(todos.len(), 2);
+        let _ = fs::remove_dir_all(memory::dir_for(&root, memory::Scope::Project));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1077,7 +1450,8 @@ mod tests {
         let config = Config::default();
         let mut todos = Vec::new();
         let mut background = BackgroundTasks::default();
-        let mut ctx = context(&root, &config, &mut todos, &mut background);
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
         let result = execute("shell", &json!({"command": "echo hello-shell"}), &mut ctx);
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("exit: 0"));
@@ -1091,7 +1465,8 @@ mod tests {
         let config = Config::default();
         let mut todos = Vec::new();
         let mut background = BackgroundTasks::default();
-        let mut ctx = context(&root, &config, &mut todos, &mut background);
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
         let started = execute(
             "shell",
             &json!({"command": "echo bg-line && ping -n 3 127.0.0.1 >nul", "background": true}),
@@ -1110,6 +1485,29 @@ mod tests {
         assert!(output.content.contains("bg-line"), "{}", output.content);
         let killed = execute("bash_kill", &json!({"task_id": id}), &mut ctx);
         assert!(killed.content.contains("killed"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_tasks_report_finished_events_once() {
+        let root = temp_root("bgevent");
+        let mut background = BackgroundTasks::default();
+        let id = background.spawn(&root, "echo bg-done").unwrap();
+        assert_eq!(background.running_count(), 1);
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while events.is_empty() && Instant::now() < deadline {
+            events = background.drain_finished();
+            if events.is_empty() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert_eq!(events.len(), 1, "one finished event");
+        assert_eq!(events[0].id, id);
+        assert_eq!(events[0].status, "exited 0");
+        assert!(events[0].tail.contains("bg-done"), "{}", events[0].tail);
+        assert!(background.drain_finished().is_empty());
+        assert_eq!(background.running_count(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

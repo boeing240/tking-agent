@@ -122,9 +122,11 @@ fn run() -> Result<(), String> {
     tui.print_styled(&agent::welcome(&agent), accent);
     agent::debug_log("welcome printed");
     agent.update_status(&mut tui);
+    agent.refresh_sessions(&mut tui);
     tui.draw_live();
     let mut exit = false;
     while !exit {
+        tui.tick();
         let changed = agent.process_bridge_events(&mut tui);
         if changed {
             agent.update_status(&mut tui);
@@ -138,7 +140,7 @@ fn run() -> Result<(), String> {
                             tui.clear_live();
                             if text.trim_start().starts_with('/') {
                                 if !agent.handle_slash(&text, &mut tui) {
-                                    tui.print_line(slash::help());
+                                    tui.print_line(&slash::help());
                                 }
                             } else {
                                 let accent = tui.theme.accent;

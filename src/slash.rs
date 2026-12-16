@@ -6,10 +6,76 @@ pub enum SlashCommand {
     Attach,
     Plan,
     Remember(String),
+    Todos,
     Usage,
     Help,
     Unknown(String),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+    pub group: &'static str,
+}
+
+pub const COMMANDS: &[CommandInfo] = &[
+    CommandInfo {
+        name: "model",
+        args: "[name]",
+        description: "list or switch provider",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "clear",
+        args: "",
+        description: "start a new session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "resume",
+        args: "[id]",
+        description: "list or load a session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "attach",
+        args: "",
+        description: "re-read the linked pane context",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "plan",
+        args: "",
+        description: "toggle plan mode",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "remember",
+        args: "text",
+        description: "save a project memory note",
+        group: "Workspace",
+    },
+    CommandInfo {
+        name: "todos",
+        args: "",
+        description: "show the session todo list",
+        group: "Info",
+    },
+    CommandInfo {
+        name: "usage",
+        args: "",
+        description: "show tokens and cost",
+        group: "Info",
+    },
+    CommandInfo {
+        name: "help",
+        args: "",
+        description: "this help",
+        group: "Info",
+    },
+];
 
 pub fn parse(line: &str) -> Option<SlashCommand> {
     let line = line.trim();
@@ -30,14 +96,33 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "attach" => SlashCommand::Attach,
         "plan" => SlashCommand::Plan,
         "remember" => SlashCommand::Remember(argument.unwrap_or_default()),
+        "todos" => SlashCommand::Todos,
         "usage" => SlashCommand::Usage,
         "help" => SlashCommand::Help,
         other => SlashCommand::Unknown(other.to_owned()),
     })
 }
 
-pub fn help() -> &'static str {
-    "/model [name]  list or switch provider\n/clear         start a new session\n/resume [id]   list or load a session\n/attach        re-read the linked pane context\n/plan          toggle plan mode\n/remember text save a memory note\n/usage         show tokens and cost\n/help          this help"
+pub fn help() -> String {
+    let mut out = String::new();
+    let mut group = "";
+    for command in COMMANDS {
+        if command.group != group {
+            if !group.is_empty() {
+                out.push('\n');
+            }
+            group = command.group;
+            out.push_str(group);
+            out.push('\n');
+        }
+        let usage = if command.args.is_empty() {
+            format!("/{}", command.name)
+        } else {
+            format!("/{} {}", command.name, command.args)
+        };
+        out.push_str(&format!("  {usage:<14} {}\n", command.description));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -60,10 +145,24 @@ mod tests {
             parse("/remember hello world"),
             Some(SlashCommand::Remember("hello world".to_owned()))
         );
+        assert_eq!(parse("/todos"), Some(SlashCommand::Todos));
         assert_eq!(parse("plain text"), None);
         assert_eq!(
             parse("/what"),
             Some(SlashCommand::Unknown("what".to_owned()))
         );
+    }
+
+    #[test]
+    fn help_is_grouped_and_aligned() {
+        let text = help();
+        assert!(text.contains("Session\n"));
+        assert!(text.contains("  /model [name]"));
+        assert!(text.contains("  /clear "));
+        assert!(text.contains("Workspace\n"));
+        assert!(text.contains("Info\n"));
+        for command in COMMANDS {
+            assert!(text.contains(&format!("/{}", command.name)));
+        }
     }
 }

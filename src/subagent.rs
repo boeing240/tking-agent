@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::cancel;
 use crate::config::{Config, Policy};
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall};
-use crate::tools::{self, BackgroundTasks, TodoItem, ToolContext, ToolOutcome};
+use crate::tools::{self, BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
 
 const SUBAGENT_STEPS: usize = 8;
 
@@ -30,6 +30,7 @@ pub fn run(
     specs.retain(|spec| spec.name != "task" && spec.name != "lsp_diagnostics");
     let mut todos = Vec::new();
     let mut background = BackgroundTasks::default();
+    let mut shell = PersistentShell::new(root.to_path_buf());
     let mut last_text = String::new();
     for _ in 0..SUBAGENT_STEPS {
         if cancel::requested() {
@@ -64,7 +65,7 @@ pub fn run(
             if cancel::requested() {
                 return Err("cancelled".to_owned());
             }
-            let outcome = run_call(&call, config, root, &mut todos, &mut background);
+            let outcome = run_call(&call, config, root, &mut todos, &mut background, &mut shell);
             let mut content = outcome.content;
             if content.chars().count() > 8000 {
                 content = content.chars().take(8000).collect();
@@ -115,6 +116,7 @@ fn run_call(
     root: &Path,
     todos: &mut Vec<TodoItem>,
     background: &mut BackgroundTasks,
+    shell: &mut PersistentShell,
 ) -> ToolOutcome {
     if cancel::requested() {
         return ToolOutcome::err("cancelled");
@@ -139,6 +141,8 @@ fn run_call(
                 bridge: None,
                 todos,
                 background,
+                shell,
+                tick: None,
                 interactive: false,
             };
             tools::execute(&call.name, &args, &mut ctx)

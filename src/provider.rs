@@ -723,6 +723,7 @@ pub mod tests {
                 kind: ProviderKind::Openai,
                 base_url: format!("http://127.0.0.1:{}", server.port),
                 model: "test-model".to_owned(),
+                context_window: None,
             },
             key: "secret".to_owned(),
         };
@@ -764,6 +765,7 @@ pub mod tests {
                 kind: ProviderKind::Anthropic,
                 base_url: format!("http://127.0.0.1:{}", server.port),
                 model: "claude-test".to_owned(),
+                context_window: None,
             },
             key: "secret".to_owned(),
         };

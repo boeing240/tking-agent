@@ -16,10 +16,13 @@ Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane.
 
 | Key | Action |
 | --- | --- |
-| Enter | send |
+| Enter | send (or accept the highlighted completion) |
 | Shift+Enter | newline |
-| Esc | cancel input / generation |
-| Up / Down | history |
+| Tab | accept completion |
+| Up / Down | completion list, then multiline cursor, then history |
+| Esc | dismiss completion, cancel a turn, or clear the input |
+| Ctrl+W / Ctrl+U / Ctrl+K | delete word / to line start / to line end |
+| Ctrl+← / →, Alt+← / → | move by word |
 | Ctrl+C | quit |
 
 ```
@@ -41,28 +44,54 @@ agent --version
 {
   "default_provider": "openai",
   "providers": [
-    { "name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini" },
+    { "name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "context_window": 32000 },
     { "name": "anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-3-5-sonnet-latest" }
   ],
   "permissions": { "shell": "ask", "write": "allow", "mcp__srv__tool": "deny" },
   "mcp_servers": [],
   "lsp_servers": [],
   "cost": { "gpt-4o-mini": { "input": 0.15, "output": 0.6 } },
-  "max_tokens": 1024
+  "max_tokens": 1024,
+  "compact_at": 0.75,
+  "shell_timeout_ms": 30000
 }
 ```
 
+- `providers[].context_window` — token window used for compaction (default `32000`).
+- `compact_at` — fraction of the window that triggers model compaction (default `0.75`). Older messages are summarized by the model into a `Summary of earlier conversation: ...` system entry; a failed summarization falls back to local truncation.
+- `shell_timeout_ms` — timeout for one persistent shell command (default `30000`).
+
+The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
+
 API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key. `TKING_AGENT_DEBUG=<path>` appends startup diagnostics to a file.
 
-Permission policies: `allow`, `ask` (default for mutating tools: tking dialog when the bridge grants `dialogs`, otherwise an inline prompt), `deny`. Read-only tools default to `allow`.
+Permission policies: `allow`, `ask` (default for mutating tools: an inline chooser with `Allow once` / `Allow for session` / `Deny`, or the tking `dialog.choose` dialog when the bridge provides it), `deny`. Read-only tools default to `allow`.
+
+## Context and memory
+
+- Project instructions: on every turn the agent reads `AGENTS.md` and `CLAUDE.md` from the project root up to your home directory (never above), general to specific, 16 KB per file and 32 KB total, and adds them to the system prompt as `# Project instructions`.
+- Project memory: notes live in `%APPDATA%\tking-agent\memory\projects\<project-hash>\*.md`, global notes in `%APPDATA%\tking-agent\memory\*.md`. The `memory` tool takes `scope: "project" | "global"` (default `project`); `read` falls back from project to global. `/remember text` appends to the project `notes` note. Project and global `notes` are included in the system prompt within a 6 KB budget, other notes are listed by name and first line.
+- The persistent `shell` keeps `cd` and environment between calls; a timeout or cancel kills the process tree and restarts the shell.
+- Background tasks (`shell background:true`) report completion back into the turn and show as `bg N` in the status.
+
+## UI
+
+- Status line: left `agent 0.2.0 · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: current · bg N`; the right side shrinks on narrow terminals.
+- During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
+- Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists.
+- `/model` and `/resume` without an argument open a chooser; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.
+- Plan mode ends with an `Execute plan` / `Keep planning` chooser.
+- A turn longer than 15 seconds sends a `Turn finished` notification when the bridge grants `notify`.
 
 ## Tools
 
-`read`, `write`, `edit`, `glob`, `grep`, `shell` (visible in the linked pane, background, or captured), `todo`, `task` (parallel subagents), `skill`, `memory`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
+`read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel subagents), `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
+
+`ask_user { question, options?, allow_free_text? }` asks the user: with `options` it opens a chooser (plus `Other…` when free text is allowed), without options it reads a line of text.
 
 ## Slash commands
 
-`/model [provider]`, `/clear`, `/resume [id]`, `/attach`, `/plan`, `/remember text`, `/usage`, `/help`.
+`/model [provider]`, `/clear`, `/resume [id]`, `/attach`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
 
 Sessions are stored as JSONL under `%APPDATA%\tking-agent\sessions\<project-hash>\`. Memory notes and skills live in `%APPDATA%\tking-agent\memory\` and `%APPDATA%\tking-agent\skills\<name>\SKILL.md`.
 

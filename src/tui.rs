@@ -1,12 +1,19 @@
 use std::collections::HashMap;
 use std::io::{Write, stdin, stdout};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::{MoveRight, MoveToColumn, MoveUp};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyModifiers,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+
+use crate::config;
+use crate::render::{MarkdownLite, format_elapsed, spinner_frame};
+use crate::slash;
 
 type Rgb = (u8, u8, u8);
 
@@ -79,6 +86,55 @@ pub enum InputAction {
     Exit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phase {
+    pub label: String,
+    pub started: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: String,
+    pub insert: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionState {
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+    pub span: (usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChooseAction {
+    Up,
+    Down,
+    Select(usize),
+    Confirm,
+    Cancel,
+    None,
+}
+
+pub fn choose_action(code: KeyCode, _selected: usize, count: usize) -> ChooseAction {
+    if count == 0 {
+        return ChooseAction::None;
+    }
+    match code {
+        KeyCode::Up => ChooseAction::Up,
+        KeyCode::Down => ChooseAction::Down,
+        KeyCode::Enter => ChooseAction::Confirm,
+        KeyCode::Esc => ChooseAction::Cancel,
+        KeyCode::Char(ch) => match ch.to_digit(10) {
+            Some(digit) if digit >= 1 && (digit as usize) <= count => {
+                ChooseAction::Select(digit as usize - 1)
+            }
+            _ => ChooseAction::None,
+        },
+        _ => ChooseAction::None,
+    }
+}
+
 /// Where the cursor sits inside the live region and how tall the input area
 /// is, for a terminal `width` cells wide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +147,13 @@ struct LiveLayout {
     rows: usize,
     /// Column where the input ends; `width` means the last row is full.
     end_column: usize,
+    /// Rows the completion list takes above the status row.
+    overlay_rows: usize,
 }
 
 /// Cells a character takes in the terminal: control characters take none and
 /// East Asian wide characters take two.
-fn char_width(ch: char) -> usize {
+pub fn char_width(ch: char) -> usize {
     let code = ch as u32;
     if code < 0x20 || (0x7f..0xa0).contains(&code) {
         return 0;
@@ -116,13 +174,58 @@ fn char_width(ch: char) -> usize {
     if wide { 2 } else { 1 }
 }
 
+fn truncate_cells(text: &str, width: usize) -> (String, usize) {
+    let mut plain = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cell = char_width(ch);
+        if used + cell > width {
+            break;
+        }
+        used += cell;
+        plain.push(ch);
+    }
+    (plain, used)
+}
+
+fn load_history(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.replace("\\n", "\n"))
+        .collect()
+}
+
+fn save_history(path: &Path, history: &[String]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let start = history.len().saturating_sub(200);
+    let text: String = history[start..]
+        .iter()
+        .map(|line| format!("{}\n", line.replace('\n', "\\n")))
+        .collect();
+    std::fs::write(path, text).map_err(|err| err.to_string())
+}
+
+const COMPLETION_VISIBLE: usize = 6;
+const PLACEHOLDER: &str = "Enter send · Shift+Enter newline · / commands";
+
 pub struct Tui {
     pub theme: Theme,
     pub prompt: String,
     pub status: String,
+    pub status_right: Vec<String>,
+    pub status_plan: bool,
+    pub phase: Option<Phase>,
     pub input: String,
     pub cursor: usize,
+    pub providers: Vec<String>,
+    pub sessions: Vec<(String, String)>,
     history: Vec<String>,
+    history_path: PathBuf,
     history_index: Option<usize>,
     stashed: String,
     live_drawn: bool,
@@ -131,6 +234,10 @@ pub struct Tui {
     footer_drawn: bool,
     footer_below: bool,
     stream_col: usize,
+    tick_count: usize,
+    markdown: MarkdownLite,
+    completion: Option<CompletionState>,
+    completion_dismissed: Option<String>,
 }
 
 impl Default for Tui {
@@ -145,9 +252,15 @@ impl Tui {
             theme: Theme::from_env(),
             prompt: "> ".to_owned(),
             status: String::new(),
+            status_right: Vec::new(),
+            status_plan: false,
+            phase: None,
             input: String::new(),
             cursor: 0,
+            providers: Vec::new(),
+            sessions: Vec::new(),
             history: Vec::new(),
+            history_path: config::home().join("history"),
             history_index: None,
             stashed: String::new(),
             live_drawn: false,
@@ -156,6 +269,10 @@ impl Tui {
             footer_drawn: false,
             footer_below: false,
             stream_col: 0,
+            tick_count: 0,
+            markdown: MarkdownLite::new(),
+            completion: None,
+            completion_dismissed: None,
         }
     }
 
@@ -164,6 +281,7 @@ impl Tui {
         let mut out = stdout();
         let _ = execute!(out, EnableBracketedPaste);
         self.raw = true;
+        self.history = load_history(&self.history_path);
         Ok(())
     }
 
@@ -192,11 +310,42 @@ impl Tui {
         self.live_drawn = false;
     }
 
+    pub fn set_phase(&mut self, label: &str) {
+        let same = self
+            .phase
+            .as_ref()
+            .map(|phase| phase.label == label)
+            .unwrap_or(false);
+        if !same {
+            self.phase = Some(Phase {
+                label: label.to_owned(),
+                started: Instant::now(),
+            });
+            if self.footer_drawn {
+                self.refresh_footer();
+            }
+        }
+    }
+
+    pub fn clear_phase(&mut self) {
+        if self.phase.take().is_some() && self.footer_drawn {
+            self.refresh_footer();
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_count += 1;
+        if self.footer_drawn && self.tick_count % 5 == 0 {
+            self.refresh_footer();
+        }
+    }
+
     /// Starts a turn: the status row stays on screen as a footer below the
     /// streamed answer until the turn ends.
     pub fn begin_turn(&mut self) {
         self.turn_active = true;
         self.stream_col = 0;
+        self.markdown = MarkdownLite::new();
         self.draw_footer();
     }
 
@@ -222,10 +371,42 @@ impl Tui {
     }
 
     fn footer_line(&self, width: usize) -> String {
-        let (status_line, status_width) = self.status_line_with_width(width);
         let mut text = String::from("\r");
-        text.push_str(&status_line);
-        if status_width < width {
+        let mut used = 0usize;
+        if let Some(phase) = &self.phase {
+            let plain = format!(
+                "{} {}… {}",
+                spinner_frame(self.tick_count),
+                phase.label,
+                format_elapsed(phase.started.elapsed())
+            );
+            let phase_width: usize = plain.chars().map(char_width).sum();
+            if phase_width + 3 < width {
+                text.push_str(&paint(&plain, self.theme.accent));
+                text.push_str(&paint(" · ", self.theme.dim));
+                used += phase_width + 3;
+                let remaining = width - used;
+                let (status_line, status_width) = self.status_line_with_width(remaining);
+                text.push_str(&status_line);
+                used += status_width;
+            } else {
+                let (mut clipped, mut clipped_width) = truncate_cells(&plain, width);
+                let plain_width: usize = plain.chars().map(char_width).sum();
+                if clipped_width < plain_width && width > 0 {
+                    let (mut head, head_width) = truncate_cells(&plain, width - 1);
+                    head.push('…');
+                    clipped = head;
+                    clipped_width = head_width + 1;
+                }
+                text.push_str(&paint(&clipped, self.theme.accent));
+                used += clipped_width;
+            }
+        } else {
+            let (status_line, status_width) = self.status_line_with_width(width);
+            text.push_str(&status_line);
+            used = status_width;
+        }
+        if used < width {
             text.push_str("\x1b[K");
         }
         text
@@ -320,8 +501,6 @@ impl Tui {
             .max(1)
     }
 
-    /// Where the cursor sits inside the live region and how tall the input
-    /// area is, for a terminal `width` cells wide.
     fn live_layout(&self, width: usize) -> LiveLayout {
         let width = width.max(1);
         let prompt = self.prompt.chars().count();
@@ -351,6 +530,7 @@ impl Tui {
             cursor_column,
             rows: row + 1,
             end_column: column.min(width),
+            overlay_rows: self.overlay_rows(),
         }
     }
 
@@ -361,26 +541,39 @@ impl Tui {
         let mut out = Vec::new();
         let _ = execute!(
             out,
-            MoveUp((1 + layout.cursor_row).min(u16::MAX as usize) as u16),
+            MoveUp((1 + layout.overlay_rows + layout.cursor_row).min(u16::MAX as usize) as u16),
             MoveToColumn(0),
             Clear(ClearType::FromCursorDown)
         );
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// The escape sequence that paints the status row and the input area,
-    /// leaving the cursor at its editing position.
+    /// The escape sequence that paints the completion overlay, the status row
+    /// and the input area, leaving the cursor at its editing position.
     fn live_draw_sequence(&self, width: usize) -> String {
-        let (status_line, status_width) = self.status_line_with_width(width);
         let layout = self.live_layout(width);
         let mut text = String::from("\r");
+        for line in self.overlay_lines(width) {
+            text.push_str(&line);
+            text.push_str("\x1b[K\r\n");
+        }
+        let (status_line, status_width) = self.status_line_with_width(width);
         text.push_str(&status_line);
         if status_width < width {
             text.push_str("\x1b[K");
         }
         text.push_str("\r\n");
         text.push_str(&paint(&self.prompt, self.theme.accent));
-        text.push_str(&self.input.replace('\n', "\r\n"));
+        if self.input.is_empty() {
+            let prompt_width: usize = self.prompt.chars().map(char_width).sum();
+            let (placeholder, placeholder_width) =
+                truncate_cells(PLACEHOLDER, width.saturating_sub(prompt_width));
+            if placeholder_width > 0 {
+                text.push_str(&paint(&placeholder, self.theme.dim));
+            }
+        } else {
+            text.push_str(&self.input.replace('\n', "\r\n"));
+        }
         if layout.end_column < width {
             text.push_str("\x1b[K");
         }
@@ -402,22 +595,56 @@ impl Tui {
         text
     }
 
-    fn status_line_with_width(&self, width: usize) -> (String, usize) {
-        let total: usize = self.status.chars().map(char_width).sum();
-        if total <= width {
-            return (paint(&self.status, self.theme.dim), total);
+    fn styled_status_left(&self, left: &str) -> String {
+        if self.status_plan
+            && let Some(index) = left.find("PLAN")
+        {
+            let before = &left[..index];
+            let after = &left[index + 4..];
+            let mut styled = String::new();
+            if !before.is_empty() {
+                styled.push_str(&paint(before, self.theme.dim));
+            }
+            styled.push_str(&paint("PLAN", self.theme.accent));
+            if !after.is_empty() {
+                styled.push_str(&paint(after, self.theme.dim));
+            }
+            return styled;
         }
-        let mut plain = String::new();
-        let mut used = 0usize;
-        for ch in self.status.chars() {
-            let cell = char_width(ch);
-            if used + cell > width {
+        paint(left, self.theme.dim)
+    }
+
+    fn status_line_with_width(&self, width: usize) -> (String, usize) {
+        let left = self.status.as_str();
+        let left_width: usize = left.chars().map(char_width).sum();
+        if left_width >= width {
+            let (plain, used) = truncate_cells(left, width);
+            return (paint(&plain, self.theme.dim), used);
+        }
+        let left_styled = self.styled_status_left(left);
+        if self.status_right.is_empty() {
+            return (left_styled, left_width);
+        }
+        let mut chosen: Option<(String, usize)> = None;
+        for drop in 0..self.status_right.len() {
+            let candidate = self.status_right[drop..].join(" · ");
+            let candidate_width: usize = candidate.chars().map(char_width).sum();
+            if left_width + 1 + candidate_width <= width {
+                chosen = Some((candidate, candidate_width));
                 break;
             }
-            used += cell;
-            plain.push(ch);
         }
-        (plain, used)
+        match chosen {
+            Some((right, right_width)) => {
+                let pad = width - left_width - right_width;
+                let mut styled = String::new();
+                styled.push_str(&left_styled);
+                styled.push_str(&" ".repeat(pad));
+                styled.push_str(&paint(&right, self.theme.dim));
+                (styled, left_width + pad + right_width)
+            }
+            None => (left_styled, left_width),
+        }
     }
 
     pub fn status_line(&self) -> String {
@@ -457,29 +684,46 @@ impl Tui {
     pub fn stream_chunk(&mut self, text: &str) {
         if self.turn_active {
             self.clear_footer();
-            let width = self.terminal_width().max(1);
-            let converted = self.advance_stream(text, width);
-            self.write_out(&converted);
+            let rendered = self.markdown.feed(text, &self.theme);
+            if !rendered.is_empty() {
+                let width = self.terminal_width().max(1);
+                let converted = self.advance_stream(&rendered, width);
+                self.write_out(&converted);
+            }
             self.draw_footer();
             return;
         }
         self.clear_live();
-        let converted = text.replace('\n', "\r\n");
+        let rendered = self.markdown.feed(text, &self.theme);
+        let converted = rendered.replace('\n', "\r\n");
         self.write_out(&converted);
     }
 
     pub fn end_stream(&mut self) {
         if self.turn_active {
             self.clear_footer();
-            self.write_out("\r\n");
-            self.stream_col = 0;
+            let flushed = self.markdown.flush(&self.theme);
+            if !flushed.is_empty() {
+                let width = self.terminal_width().max(1);
+                let converted = self.advance_stream(&flushed, width);
+                self.write_out(&converted);
+            }
+            if self.stream_col > 0 {
+                self.write_out("\r\n");
+                self.stream_col = 0;
+            }
             self.draw_footer();
             return;
         }
-        self.write_out("\r\n");
+        let flushed = self.markdown.flush(&self.theme);
+        if !flushed.is_empty() {
+            self.write_out(&flushed.replace('\n', "\r\n"));
+        }
     }
 
     pub fn confirm(&mut self, prompt: &str) -> bool {
+        let had_footer = self.footer_drawn;
+        self.clear_footer();
         self.clear_live();
         if self.raw {
             let _ = disable_raw_mode();
@@ -493,13 +737,317 @@ impl Tui {
             let _ = enable_raw_mode();
         }
         self.stream_col = 0;
-        if self.turn_active {
+        if had_footer {
             self.draw_footer();
         }
         matches!(line.trim().chars().next(), Some('y' | 'Y'))
     }
 
+    pub fn ask_text(&mut self, prompt: &str) -> Option<String> {
+        let had_footer = self.footer_drawn;
+        self.clear_footer();
+        self.clear_live();
+        if self.raw {
+            let _ = disable_raw_mode();
+        }
+        let mut out = stdout();
+        let _ = write!(out, "{prompt}: ");
+        let _ = out.flush();
+        let mut line = String::new();
+        let _ = stdin().read_line(&mut line);
+        if self.raw {
+            let _ = enable_raw_mode();
+        }
+        self.stream_col = 0;
+        if had_footer {
+            self.draw_footer();
+        }
+        let answer = line.trim().to_owned();
+        if answer.is_empty() {
+            None
+        } else {
+            Some(answer)
+        }
+    }
+
+    fn chooser_lines(
+        &self,
+        title: &str,
+        message: &str,
+        options: &[String],
+        selected: usize,
+        width: usize,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let (title, _) = truncate_cells(title, width);
+        lines.push(paint(&title, self.theme.accent));
+        for line in message.lines() {
+            let (clipped, _) = truncate_cells(line, width);
+            lines.push(paint(&clipped, self.theme.dim));
+        }
+        lines.push(String::new());
+        for (index, option) in options.iter().enumerate() {
+            let marker = if index == selected { "▸ " } else { "  " };
+            let text = format!("{marker}{}. {}", index + 1, option);
+            let (clipped, _) = truncate_cells(&text, width);
+            if index == selected {
+                lines.push(paint(&clipped, self.theme.accent));
+            } else {
+                lines.push(clipped);
+            }
+        }
+        lines
+    }
+
+    fn draw_chooser(
+        &mut self,
+        title: &str,
+        message: &str,
+        options: &[String],
+        selected: usize,
+        width: usize,
+    ) -> usize {
+        let lines = self.chooser_lines(title, message, options, selected, width);
+        let mut out = String::new();
+        for line in &lines {
+            out.push_str(&format!("\r{line}\x1b[K\r\n"));
+        }
+        self.write_out(&out);
+        lines.len()
+    }
+
+    fn clear_drawn(&mut self, lines: usize) {
+        let mut out = Vec::new();
+        let _ = execute!(
+            out,
+            MoveUp(lines.min(u16::MAX as usize) as u16),
+            MoveToColumn(0),
+            Clear(ClearType::FromCursorDown)
+        );
+        self.write_out(&String::from_utf8_lossy(&out));
+    }
+
+    pub fn choose(&mut self, title: &str, message: &str, options: &[String]) -> Option<usize> {
+        if options.is_empty() {
+            return None;
+        }
+        let had_footer = self.footer_drawn;
+        self.clear_footer();
+        self.clear_live();
+        let width = self.terminal_width().max(1);
+        let mut selected = 0usize;
+        let mut drawn = self.draw_chooser(title, message, options, selected, width);
+        let result = loop {
+            let key = loop {
+                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                    match event::read() {
+                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
+                        _ => {}
+                    }
+                }
+            };
+            match choose_action(key.code, selected, options.len()) {
+                ChooseAction::Up => {
+                    selected = if selected == 0 {
+                        options.len() - 1
+                    } else {
+                        selected - 1
+                    };
+                }
+                ChooseAction::Down => {
+                    selected = (selected + 1) % options.len();
+                }
+                ChooseAction::Select(index) => break Some(index),
+                ChooseAction::Confirm => break Some(selected),
+                ChooseAction::Cancel => break None,
+                ChooseAction::None => continue,
+            }
+            self.clear_drawn(drawn);
+            drawn = self.draw_chooser(title, message, options, selected, width);
+        };
+        self.clear_drawn(drawn);
+        if had_footer {
+            self.draw_footer();
+        }
+        result
+    }
+
+    pub fn completion(&self) -> Option<&CompletionState> {
+        self.completion.as_ref()
+    }
+
+    fn overlay_rows(&self) -> usize {
+        self.completion
+            .as_ref()
+            .map(|state| state.items.len().min(COMPLETION_VISIBLE))
+            .unwrap_or(0)
+    }
+
+    fn overlay_lines(&self, width: usize) -> Vec<String> {
+        let Some(state) = self.completion.as_ref() else {
+            return Vec::new();
+        };
+        let start = if state.selected >= COMPLETION_VISIBLE {
+            state.selected + 1 - COMPLETION_VISIBLE
+        } else {
+            0
+        };
+        let mut lines = Vec::new();
+        for (offset, item) in state
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(COMPLETION_VISIBLE)
+        {
+            let selected = offset == state.selected;
+            let marker = if selected { "▸ " } else { "  " };
+            let text = format!("{marker}{}  {}", item.label, item.detail);
+            let (clipped, _) = truncate_cells(&text, width);
+            if selected {
+                lines.push(paint(&clipped, self.theme.accent));
+            } else {
+                lines.push(paint(&clipped, self.theme.dim));
+            }
+        }
+        lines
+    }
+
+    fn compute_completion(&self) -> Option<CompletionState> {
+        if self.cursor != self.input.chars().count() {
+            return None;
+        }
+        if !self.input.starts_with('/') {
+            return None;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let Some(space) = chars.iter().position(|ch| ch.is_whitespace()) else {
+            let prefix: String = chars[1..].iter().collect::<String>().to_lowercase();
+            let items: Vec<CompletionItem> = slash::COMMANDS
+                .iter()
+                .filter(|command| command.name.starts_with(&prefix))
+                .map(|command| CompletionItem {
+                    label: format!("/{}", command.name),
+                    detail: command.description.to_owned(),
+                    insert: if command.args.is_empty() {
+                        format!("/{}", command.name)
+                    } else {
+                        format!("/{} ", command.name)
+                    },
+                })
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            return Some(CompletionState {
+                items,
+                selected: 0,
+                span: (0, chars.len()),
+            });
+        };
+        let command: String = chars[1..space].iter().collect();
+        let arg_start = space + 1;
+        let argument: String = chars[arg_start..].iter().collect();
+        if argument.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let items: Vec<CompletionItem> = match command.as_str() {
+            "model" => self
+                .providers
+                .iter()
+                .filter(|provider| provider.starts_with(&argument))
+                .map(|provider| CompletionItem {
+                    label: provider.clone(),
+                    detail: "provider".to_owned(),
+                    insert: provider.clone(),
+                })
+                .collect(),
+            "resume" => self
+                .sessions
+                .iter()
+                .filter(|(id, preview)| {
+                    id.starts_with(&argument)
+                        || preview.to_lowercase().contains(&argument.to_lowercase())
+                })
+                .map(|(id, preview)| CompletionItem {
+                    label: id.clone(),
+                    detail: preview.clone(),
+                    insert: id.clone(),
+                })
+                .collect(),
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        Some(CompletionState {
+            items,
+            selected: 0,
+            span: (arg_start, chars.len()),
+        })
+    }
+
+    fn refresh_completion(&mut self) {
+        if self.completion_dismissed.as_deref() == Some(self.input.as_str()) {
+            self.completion = None;
+            return;
+        }
+        self.completion_dismissed = None;
+        self.completion = self.compute_completion();
+    }
+
+    fn completion_result(&self) -> Option<String> {
+        let state = self.completion.as_ref()?;
+        let item = state.items.get(state.selected)?;
+        let chars: Vec<char> = self.input.chars().collect();
+        let start = state.span.0.min(chars.len());
+        let end = state.span.1.min(chars.len()).max(start);
+        let mut result: String = chars[..start].iter().collect();
+        result.push_str(&item.insert);
+        result.extend(&chars[end..]);
+        Some(result)
+    }
+
+    fn completion_changes_input(&self) -> bool {
+        self.completion_result()
+            .map(|result| result != self.input)
+            .unwrap_or(false)
+    }
+
+    fn accept_completion(&mut self) -> bool {
+        let Some(result) = self.completion_result() else {
+            return false;
+        };
+        let changed = result != self.input;
+        self.input = result;
+        self.cursor = self.input.chars().count();
+        self.completion_dismissed = None;
+        self.completion = self.compute_completion();
+        changed
+    }
+
+    fn completion_move(&mut self, delta: isize) {
+        if let Some(state) = self.completion.as_mut() {
+            let len = state.items.len();
+            if len == 0 {
+                return;
+            }
+            let current = state.selected as isize;
+            state.selected = (current + delta).rem_euclid(len as isize) as usize;
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
+        let action = self.handle_key_inner(key);
+        let moving_in_completion =
+            self.completion.is_some() && matches!(key.code, KeyCode::Up | KeyCode::Down);
+        if !moving_in_completion {
+            self.refresh_completion();
+        }
+        action
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> InputAction {
         let modifiers = key.modifiers;
         match key.code {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
@@ -507,20 +1055,36 @@ impl Tui {
                 InputAction::None
             }
             KeyCode::Enter => {
+                if self.completion_changes_input() && self.accept_completion() {
+                    return InputAction::None;
+                }
                 let text = std::mem::take(&mut self.input);
                 self.cursor = 0;
                 self.history_index = None;
                 self.stashed.clear();
+                self.completion = None;
                 if !text.trim().is_empty() {
                     if self.history.last().map(String::as_str) != Some(text.as_str()) {
                         self.history.push(text.clone());
+                    }
+                    if self.raw {
+                        let _ = save_history(&self.history_path, &self.history);
                     }
                     InputAction::Submit(text)
                 } else {
                     InputAction::None
                 }
             }
+            KeyCode::Tab => {
+                self.accept_completion();
+                InputAction::None
+            }
             KeyCode::Esc => {
+                if self.completion.is_some() {
+                    self.completion_dismissed = Some(self.input.clone());
+                    self.completion = None;
+                    return InputAction::None;
+                }
                 if self.input.is_empty() {
                     InputAction::Cancel
                 } else {
@@ -531,6 +1095,32 @@ impl Tui {
                 }
             }
             KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => InputAction::Exit,
+            KeyCode::Char('w') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_word_before();
+                InputAction::None
+            }
+            KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_to_line_start();
+                InputAction::None
+            }
+            KeyCode::Char('k') if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_to_line_end();
+                InputAction::None
+            }
+            KeyCode::Left
+                if modifiers.contains(KeyModifiers::CONTROL)
+                    || modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.cursor = self.prev_word_boundary();
+                InputAction::None
+            }
+            KeyCode::Right
+                if modifiers.contains(KeyModifiers::CONTROL)
+                    || modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.cursor = self.next_word_boundary();
+                InputAction::None
+            }
             KeyCode::Char(ch)
                 if !modifiers.contains(KeyModifiers::CONTROL)
                     && !modifiers.contains(KeyModifiers::ALT) =>
@@ -572,11 +1162,23 @@ impl Tui {
                 InputAction::None
             }
             KeyCode::Up => {
-                self.history_prev();
+                if self.completion.is_some() {
+                    self.completion_move(-1);
+                    return InputAction::None;
+                }
+                if !self.move_up_line() {
+                    self.history_prev();
+                }
                 InputAction::None
             }
             KeyCode::Down => {
-                self.history_next();
+                if self.completion.is_some() {
+                    self.completion_move(1);
+                    return InputAction::None;
+                }
+                if !self.move_down_line() {
+                    self.history_next();
+                }
                 InputAction::None
             }
             _ => InputAction::None,
@@ -590,6 +1192,7 @@ impl Tui {
             }
             self.insert_char(ch);
         }
+        self.refresh_completion();
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -604,6 +1207,129 @@ impl Tui {
             .nth(char_index)
             .map(|(index, _)| index)
             .unwrap_or(self.input.len())
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut index = self.cursor.min(chars.len());
+        while index > 0 && chars[index - 1].is_whitespace() && chars[index - 1] != '\n' {
+            index -= 1;
+        }
+        if index > 0 && chars[index - 1] == '\n' {
+            return index;
+        }
+        while index > 0 && !chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let len = chars.len();
+        let mut index = self.cursor.min(len);
+        while index < len && chars[index].is_whitespace() && chars[index] != '\n' {
+            index += 1;
+        }
+        if index < len && chars[index] == '\n' {
+            return index;
+        }
+        while index < len && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    fn line_start_index(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut index = self.cursor.min(chars.len());
+        while index > 0 && chars[index - 1] != '\n' {
+            index -= 1;
+        }
+        index
+    }
+
+    fn line_end_index(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut index = self.cursor.min(chars.len());
+        while index < chars.len() && chars[index] != '\n' {
+            index += 1;
+        }
+        index
+    }
+
+    fn delete_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let start_byte = self.byte_index(start);
+        let end_byte = self.byte_index(end);
+        self.input.replace_range(start_byte..end_byte, "");
+        self.cursor = start;
+    }
+
+    fn delete_word_before(&mut self) {
+        let start = self.prev_word_boundary();
+        let cursor = self.cursor;
+        self.delete_range(start, cursor);
+    }
+
+    fn delete_to_line_start(&mut self) {
+        let start = self.line_start_index();
+        let cursor = self.cursor;
+        self.delete_range(start, cursor);
+    }
+
+    fn delete_to_line_end(&mut self) {
+        let end = self.line_end_index();
+        let cursor = self.cursor;
+        self.delete_range(cursor, end);
+    }
+
+    fn move_up_line(&mut self) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let mut line_start = cursor;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let column = cursor - line_start;
+        let previous_end = line_start - 1;
+        let mut previous_start = previous_end;
+        while previous_start > 0 && chars[previous_start - 1] != '\n' {
+            previous_start -= 1;
+        }
+        let previous_len = previous_end - previous_start;
+        self.cursor = previous_start + column.min(previous_len);
+        true
+    }
+
+    fn move_down_line(&mut self) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let mut line_start = cursor;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        let column = cursor - line_start;
+        let mut line_end = cursor;
+        while line_end < chars.len() && chars[line_end] != '\n' {
+            line_end += 1;
+        }
+        if line_end >= chars.len() {
+            return false;
+        }
+        let next_start = line_end + 1;
+        let mut next_end = next_start;
+        while next_end < chars.len() && chars[next_end] != '\n' {
+            next_end += 1;
+        }
+        let next_len = next_end - next_start;
+        self.cursor = next_start + column.min(next_len);
+        true
     }
 
     fn history_prev(&mut self) {
@@ -713,6 +1439,29 @@ mod tests {
     }
 
     #[test]
+    fn history_persists_last_200_entries_to_disk() {
+        let dir = std::env::temp_dir().join(format!("tking-agent-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history");
+        let mut entries: Vec<String> = (0..250).map(|index| format!("cmd {index}")).collect();
+        entries.push("multi\nline".to_owned());
+        save_history(&path, &entries).unwrap();
+        let loaded = load_history(&path);
+        assert_eq!(loaded.len(), 200);
+        assert_eq!(loaded.first().unwrap(), "cmd 51");
+        assert_eq!(loaded.last().unwrap(), "multi\nline");
+
+        let mut tui = Tui::new();
+        tui.history_path = path.clone();
+        tui.raw = true;
+        type_text(&mut tui, "saved-input");
+        tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let saved = load_history(&path);
+        assert_eq!(saved.last().unwrap(), "saved-input");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_live_region_stays_on_the_status_row_while_typing() {
         let mut tui = Tui::new();
         tui.status = "agent status".to_owned();
@@ -772,6 +1521,70 @@ mod tests {
     }
 
     #[test]
+    fn status_compresses_the_right_side_on_narrow_width() {
+        let mut tui = Tui::new();
+        tui.status = "agent 0.2.0 · p/m · exec".to_owned();
+        tui.status_right = vec![
+            "tokens 10/20".to_owned(),
+            "$0.0010".to_owned(),
+            "pane 2".to_owned(),
+            "cwd tking".to_owned(),
+            "todo 1/3".to_owned(),
+        ];
+        let full = tui.status_right.join(" · ");
+        let expected_width = tui.status.chars().count() + 1 + full.chars().count();
+        let (line, width) = tui.status_line_with_width(expected_width);
+        assert_eq!(width, expected_width);
+        assert!(line.contains(&full));
+
+        let (line, width) = tui.status_line_with_width(expected_width - 5);
+        assert!(width <= expected_width - 5);
+        assert!(line.contains("agent 0.2.0 · p/m · exec"));
+        assert!(!line.contains("tokens 10/20"), "{line}");
+        assert!(line.contains("cwd tking"), "{line}");
+
+        let (line, width) = tui.status_line_with_width(10);
+        assert_eq!(width, 10);
+        assert_eq!(line, "agent 0.2.");
+    }
+
+    #[test]
+    fn plan_mode_is_highlighted_in_the_status() {
+        let mut tui = Tui::new();
+        tui.theme.accent = Some((0, 0, 255));
+        tui.theme.dim = Some((128, 128, 128));
+        tui.status = "agent 0.2.0 · p/m · PLAN".to_owned();
+        tui.status_plan = true;
+        let (line, _) = tui.status_line_with_width(80);
+        assert!(line.contains("\x1b[38;2;0;0;255mPLAN\x1b[0m"), "{line}");
+    }
+
+    #[test]
+    fn footer_shows_phase_and_survives_a_narrow_terminal() {
+        let mut tui = Tui::new();
+        tui.status = "agent 0.2.0 · p/m · exec".to_owned();
+        let plain = tui.footer_line(80);
+        assert!(plain.contains("agent 0.2.0"));
+        tui.set_phase("running shell");
+        let with_phase = tui.footer_line(80);
+        assert!(with_phase.contains("running shell…"), "{with_phase}");
+        assert!(with_phase.contains("agent 0.2.0"), "{with_phase}");
+        let narrow = tui.footer_line(5);
+        assert!(narrow.contains("running") || narrow.contains('…'));
+        tui.clear_phase();
+        assert!(!tui.footer_line(80).contains("running shell"));
+        let mut tui = Tui::new();
+        tui.input = "hi".to_owned();
+        tui.cursor = 2;
+        for width in 0..5 {
+            let _ = tui.live_draw_sequence(width);
+            let _ = tui.live_clear_sequence(width);
+            let _ = tui.footer_line(width);
+            let _ = tui.status_line_with_width(width);
+        }
+    }
+
+    #[test]
     fn editing_and_escape_work() {
         let mut tui = Tui::new();
         type_text(&mut tui, "abc");
@@ -794,5 +1607,151 @@ mod tests {
             tui.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             InputAction::Exit
         );
+    }
+
+    #[test]
+    fn word_and_line_editing_shortcuts_work() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "one two three");
+        tui.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "one two ");
+        tui.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "one ");
+        tui.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "");
+
+        type_text(&mut tui, "alpha beta gamma");
+        for _ in 0..2 {
+            tui.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL));
+        }
+        assert_eq!(tui.cursor, 6, "cursor lands at the start of `beta`");
+        tui.handle_key(key(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(tui.cursor, 10, "cursor lands at the end of `beta`");
+        tui.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        tui.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "");
+
+        type_text(&mut tui, "first line\nsecond");
+        tui.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL));
+        tui.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(tui.cursor, 11);
+        tui.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "first line\nsecond");
+    }
+
+    #[test]
+    fn multiline_up_and_down_move_the_cursor_before_history() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "old");
+        tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        type_text(&mut tui, "ab");
+        tui.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_text(&mut tui, "cd");
+        assert_eq!(tui.input, "ab\ncd");
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(tui.cursor, 2, "moved to the end of the first line");
+        assert_eq!(tui.input, "ab\ncd");
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(tui.input, "old", "at the first line Up goes to history");
+        tui.input = "ab\ncd".to_owned();
+        tui.cursor = 0;
+        tui.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(tui.cursor, 3, "moved to the start of the second line");
+        tui.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(tui.cursor, 5);
+    }
+
+    #[test]
+    fn completion_filters_commands_accepts_and_closes() {
+        let mut tui = Tui::new();
+        tui.providers = vec!["openai".to_owned(), "starimg".to_owned()];
+        tui.sessions = vec![("abc123".to_owned(), "fix the bug".to_owned())];
+        type_text(&mut tui, "/");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), slash::COMMANDS.len());
+        assert_eq!(state.span, (0, 1));
+        type_text(&mut tui, "mo");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "/model");
+        tui.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tui.input, "/model ");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.selected, 0);
+        tui.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(tui.completion().unwrap().selected, 1);
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(tui.completion().unwrap().selected, 1);
+        tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(tui.input, "/model starimg");
+        assert!(tui.completion().is_some());
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("/model starimg".to_owned()));
+
+        type_text(&mut tui, "/resume ab");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items[0].label, "abc123");
+        tui.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tui.input, "/resume abc123");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("/resume abc123".to_owned()));
+
+        type_text(&mut tui, "/mod");
+        assert!(tui.completion().is_some());
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(tui.completion().is_none());
+        assert_eq!(tui.input, "/mod");
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(tui.input, "");
+    }
+
+    #[test]
+    fn overlay_rows_extend_the_live_region_above_the_status() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "/");
+        let layout = tui.live_layout(80);
+        assert_eq!(layout.overlay_rows, COMPLETION_VISIBLE);
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("/model"), "{draw}");
+        let clear = tui.live_clear_sequence(80);
+        assert!(
+            clear.contains(&format!("\x1b[{}A", 1 + layout.overlay_rows)),
+            "{clear:?}"
+        );
+        tui.input = "/model ".to_owned();
+        tui.cursor = 7;
+        tui.providers = vec!["a".to_owned()];
+        tui.refresh_completion();
+        let layout = tui.live_layout(80);
+        assert_eq!(layout.overlay_rows, 1);
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("provider"), "{draw}");
+    }
+
+    #[test]
+    fn chooser_key_actions_map_arrows_enter_esc_and_digits() {
+        assert_eq!(choose_action(KeyCode::Up, 0, 3), ChooseAction::Up);
+        assert_eq!(choose_action(KeyCode::Down, 0, 3), ChooseAction::Down);
+        assert_eq!(choose_action(KeyCode::Enter, 0, 3), ChooseAction::Confirm);
+        assert_eq!(choose_action(KeyCode::Esc, 0, 3), ChooseAction::Cancel);
+        assert_eq!(
+            choose_action(KeyCode::Char('2'), 0, 3),
+            ChooseAction::Select(1)
+        );
+        assert_eq!(choose_action(KeyCode::Char('9'), 0, 3), ChooseAction::None);
+        assert_eq!(choose_action(KeyCode::Char('x'), 0, 3), ChooseAction::None);
+        assert_eq!(choose_action(KeyCode::Enter, 0, 0), ChooseAction::None);
+    }
+
+    #[test]
+    fn placeholder_is_drawn_only_for_empty_input() {
+        let mut tui = Tui::new();
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("Enter send"), "{draw}");
+        type_text(&mut tui, "x");
+        let draw = tui.live_draw_sequence(80);
+        assert!(!draw.contains("Enter send"), "{draw}");
     }
 }

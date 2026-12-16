@@ -22,6 +22,8 @@ pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,6 +76,14 @@ pub struct Config {
     pub cost: HashMap<String, CostEntry>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub compact_at: Option<f64>,
+    #[serde(default = "default_shell_timeout_ms")]
+    pub shell_timeout_ms: u64,
+}
+
+fn default_shell_timeout_ms() -> u64 {
+    30_000
 }
 
 fn default_provider_name() -> String {
@@ -89,12 +99,14 @@ impl Default for Config {
                     kind: ProviderKind::Openai,
                     base_url: "https://api.openai.com/v1".to_owned(),
                     model: "gpt-4o-mini".to_owned(),
+                    context_window: None,
                 },
                 ProviderConfig {
                     name: "anthropic".to_owned(),
                     kind: ProviderKind::Anthropic,
                     base_url: "https://api.anthropic.com".to_owned(),
                     model: "claude-3-5-sonnet-latest".to_owned(),
+                    context_window: None,
                 },
             ],
             default_provider: default_provider_name(),
@@ -103,7 +115,27 @@ impl Default for Config {
             lsp_servers: Vec::new(),
             cost: HashMap::new(),
             max_tokens: None,
+            compact_at: None,
+            shell_timeout_ms: default_shell_timeout_ms(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Stamp {
+    pub exists: bool,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn stamp(path: &Path) -> Stamp {
+    match fs::metadata(path) {
+        Ok(meta) => Stamp {
+            exists: true,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        },
+        Err(_) => Stamp::default(),
     }
 }
 
@@ -115,6 +147,12 @@ impl Config {
         let text = fs::read_to_string(path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    pub fn load_stamped(path: &Path) -> Result<(Config, Stamp), String> {
+        let stamp = stamp(path);
+        let config = Config::load(path)?;
+        Ok((config, stamp))
     }
 
     pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
@@ -132,7 +170,7 @@ impl Config {
         }
         match tool {
             "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
-            | "lsp_diagnostics" => Policy::Allow,
+            | "lsp_diagnostics" | "ask_user" => Policy::Allow,
             "write" | "edit" | "shell" | "task" | "bash_kill" | "mcp" | "lsp" => Policy::Ask,
             _ => Policy::Ask,
         }
@@ -153,16 +191,25 @@ pub fn config_path() -> PathBuf {
     home().join("config.json")
 }
 
-pub fn sessions_dir(root: &Path) -> PathBuf {
+pub fn project_hash(root: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(root.to_string_lossy().to_lowercase().as_bytes());
     let digest = hasher.finalize();
-    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    home().join("sessions").join(hash)
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn memory_dir() -> PathBuf {
+pub fn sessions_dir(root: &Path) -> PathBuf {
+    home().join("sessions").join(project_hash(root))
+}
+
+pub fn global_memory_dir() -> PathBuf {
     home().join("memory")
+}
+
+pub fn memory_dir(root: &Path) -> PathBuf {
+    global_memory_dir()
+        .join("projects")
+        .join(project_hash(root))
 }
 
 pub fn skills_dir() -> PathBuf {
