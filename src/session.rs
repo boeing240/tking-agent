@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::sessions_dir;
 use crate::provider::Message;
+use crate::{find_ci_matches, normalize_whitespace};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
@@ -21,6 +22,12 @@ pub struct SessionInfo {
     pub updated: u64,
     pub preview: String,
     pub messages: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMatch {
+    pub info: SessionInfo,
+    pub snippet: String,
 }
 
 pub struct Session {
@@ -50,6 +57,13 @@ impl Session {
             dir,
             id: id.to_owned(),
         })
+    }
+
+    pub fn exists(root: &Path, id: &str) -> bool {
+        if id.is_empty() || id.contains(['/', '\\', ':']) || id.contains("..") {
+            return false;
+        }
+        sessions_dir(root).join(format!("{id}.jsonl")).is_file()
     }
 
     pub fn id(&self) -> &str {
@@ -103,50 +117,103 @@ impl Session {
     }
 
     pub fn list(root: &Path) -> Vec<SessionInfo> {
-        let dir = sessions_dir(root);
-        let Ok(entries) = fs::read_dir(&dir) else {
+        read_sessions(root)
+            .into_iter()
+            .map(|(info, _)| info)
+            .collect()
+    }
+
+    pub fn search(root: &Path, query: &str) -> Vec<SessionMatch> {
+        let needle = normalize_whitespace(query);
+        if needle.is_empty() {
             return Vec::new();
-        };
-        let mut sessions = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        }
+        let mut matches = Vec::new();
+        for (info, messages) in read_sessions(root) {
+            let id_match = !find_ci_matches(&info.id, &needle).is_empty();
+            let mut message_match = None;
+            for message in &messages {
+                let normalized = normalize_whitespace(&message.content);
+                if let Some(&(start, end)) = find_ci_matches(&normalized, &needle).first() {
+                    message_match = Some((normalized, start, end));
+                    break;
+                }
+            }
+            if !id_match && message_match.is_none() {
                 continue;
             }
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
+            let snippet = match message_match {
+                Some((text, start, end)) => snippet_around(&text, start, end),
+                None => info.preview.clone(),
             };
-            let messages = load_messages(&path).unwrap_or_default();
-            let updated = messages
-                .last()
-                .map(|_| {
-                    fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_millis() as u64)
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            let preview = messages
-                .iter()
-                .find(|message| message.role == "user")
-                .map(|message| truncate(&message.content, 60))
-                .unwrap_or_default();
-            sessions.push(SessionInfo {
-                id: id.to_owned(),
-                updated,
-                preview,
-                messages: messages.len(),
-            });
+            matches.push(SessionMatch { info, snippet });
         }
-        sessions.sort_by_key(|item| std::cmp::Reverse(item.updated));
-        sessions
+        matches
     }
 
     pub fn latest(root: &Path) -> Option<SessionInfo> {
         Session::list(root).into_iter().next()
     }
+}
+
+fn read_sessions(root: &Path) -> Vec<(SessionInfo, Vec<Message>)> {
+    let dir = sessions_dir(root);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let messages = load_messages(&path).unwrap_or_default();
+        let updated = messages
+            .last()
+            .map(|_| {
+                fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let preview = messages
+            .iter()
+            .find(|message| message.role == "user")
+            .map(|message| truncate(&message.content, 60))
+            .unwrap_or_default();
+        let info = SessionInfo {
+            id: id.to_owned(),
+            updated,
+            preview,
+            messages: messages.len(),
+        };
+        sessions.push((info, messages));
+    }
+    sessions.sort_by_key(|(info, _)| std::cmp::Reverse(info.updated));
+    sessions
+}
+
+fn snippet_around(text: &str, start_char: usize, end_char: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let start_char = start_char.min(chars.len());
+    let end_char = end_char.min(chars.len()).max(start_char);
+    let start = start_char.saturating_sub(24);
+    let end = (end_char + 24).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn load_messages(path: &Path) -> Result<Vec<Message>, String> {
@@ -249,6 +316,72 @@ mod tests {
             .unwrap();
         let loaded = session.load().unwrap();
         assert_eq!(loaded, vec![summary, Message::user("tail")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_finds_sessions_by_text_and_id_without_touching_them() {
+        let root = temp_root("search");
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("first question")).unwrap();
+        first
+            .append(&Message::assistant("the unique needle is here"))
+            .unwrap();
+        let first_path = first.path();
+        let first_before = fs::read(&first_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = Session::new(&root).unwrap();
+        second.append(&Message::user("unrelated topic")).unwrap();
+        let second_before = fs::read(second.path()).unwrap();
+
+        let by_text = Session::search(&root, "NEEDLE");
+        assert_eq!(by_text.len(), 1);
+        assert_eq!(by_text[0].info.id, first.id());
+        assert!(
+            by_text[0].snippet.contains("needle"),
+            "{}",
+            by_text[0].snippet
+        );
+
+        let by_id = Session::search(&root, &first.id()[..4]);
+        assert!(by_id.iter().any(|item| item.info.id == first.id()));
+
+        let other = Session::search(&root, "unrelated");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].info.id, second.id());
+        assert!(Session::search(&root, "no such text").is_empty());
+
+        assert_eq!(fs::read(&first_path).unwrap(), first_before);
+        assert_eq!(fs::read(second.path()).unwrap(), second_before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_handles_unicode_folding_and_whitespace() {
+        let root = temp_root("search-unicode");
+        let session = Session::new(&root).unwrap();
+        session
+            .append(&Message::user(format!(
+                "{} needle here\n\n  hello   world",
+                "İ".repeat(40)
+            )))
+            .unwrap();
+        let by_needle = Session::search(&root, "NEEDLE");
+        assert_eq!(by_needle.len(), 1);
+        assert!(
+            by_needle[0].snippet.contains("needle"),
+            "{}",
+            by_needle[0].snippet
+        );
+        let by_words = Session::search(&root, "hello world");
+        assert_eq!(by_words.len(), 1);
+        assert!(
+            by_words[0].snippet.contains("hello world"),
+            "{}",
+            by_words[0].snippet
+        );
+        assert!(Session::exists(&root, session.id()));
+        assert!(!Session::exists(&root, "../outside"));
         let _ = fs::remove_dir_all(&root);
     }
 

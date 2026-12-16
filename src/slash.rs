@@ -35,8 +35,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "resume",
-        args: "[id]",
-        description: "list or load a session",
+        args: "[query]",
+        description: "list, search or load a session",
         group: "Session",
     },
     CommandInfo {

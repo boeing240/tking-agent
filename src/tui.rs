@@ -78,6 +78,45 @@ pub fn paint(text: &str, color: Option<Rgb>) -> String {
     }
 }
 
+fn paint_bold(text: &str, color: Option<Rgb>) -> String {
+    match color {
+        Some((r, g, b)) => format!("\x1b[1;38;2;{r};{g};{b}m{text}\x1b[0m"),
+        None => format!("\x1b[1m{text}\x1b[0m"),
+    }
+}
+
+fn paint_highlighted(
+    text: &str,
+    base: Option<Rgb>,
+    highlight: Option<Rgb>,
+    matches: &[(usize, usize)],
+) -> String {
+    if matches.is_empty() {
+        return paint(text, base);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for &(start, end) in matches {
+        let start = start.min(chars.len());
+        let end = end.min(chars.len()).max(start);
+        if start > cursor {
+            let segment: String = chars[cursor..start].iter().collect();
+            out.push_str(&paint(&segment, base));
+        }
+        if end > start {
+            let segment: String = chars[start..end].iter().collect();
+            out.push_str(&paint_bold(&segment, highlight));
+        }
+        cursor = end;
+    }
+    if cursor < chars.len() {
+        let segment: String = chars[cursor..].iter().collect();
+        out.push_str(&paint(&segment, base));
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
     None,
@@ -814,6 +853,7 @@ impl Tui {
         options: &[String],
         selected: usize,
         width: usize,
+        highlights: Option<&[Vec<(usize, usize)>]>,
     ) -> Vec<String> {
         let mut lines = Vec::new();
         let (title, _) = truncate_cells(title, width);
@@ -825,13 +865,25 @@ impl Tui {
         lines.push(String::new());
         for (index, option) in options.iter().enumerate() {
             let marker = if index == selected { "▸ " } else { "  " };
-            let text = format!("{marker}{}. {}", index + 1, option);
-            let (clipped, _) = truncate_cells(&text, width);
-            if index == selected {
-                lines.push(paint(&clipped, self.theme.accent));
+            let prefix = format!("{marker}{}. ", index + 1);
+            let prefix_width: usize = prefix.chars().map(char_width).sum();
+            let base = if index == selected {
+                self.theme.accent
             } else {
-                lines.push(clipped);
+                None
+            };
+            if prefix_width >= width {
+                let (clipped, _) = truncate_cells(&prefix, width);
+                lines.push(paint(&clipped, base));
+                continue;
             }
+            let (clipped, _) = truncate_cells(option, width - prefix_width);
+            let matches = highlights
+                .and_then(|list| list.get(index))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let styled = paint_highlighted(&clipped, base, self.theme.accent, matches);
+            lines.push(format!("{}{styled}", paint(&prefix, base)));
         }
         lines
     }
@@ -843,8 +895,9 @@ impl Tui {
         options: &[String],
         selected: usize,
         width: usize,
+        highlights: Option<&[Vec<(usize, usize)>]>,
     ) -> usize {
-        let lines = self.chooser_lines(title, message, options, selected, width);
+        let lines = self.chooser_lines(title, message, options, selected, width, highlights);
         let mut out = String::new();
         for line in &lines {
             out.push_str(&format!("\r{line}\x1b[K\r\n"));
@@ -865,6 +918,16 @@ impl Tui {
     }
 
     pub fn choose(&mut self, title: &str, message: &str, options: &[String]) -> Option<usize> {
+        self.choose_highlighted(title, message, options, None)
+    }
+
+    pub fn choose_highlighted(
+        &mut self,
+        title: &str,
+        message: &str,
+        options: &[String],
+        highlights: Option<&[Vec<(usize, usize)>]>,
+    ) -> Option<usize> {
         if options.is_empty() {
             return None;
         }
@@ -873,7 +936,7 @@ impl Tui {
         self.clear_live();
         let width = self.terminal_width().max(1);
         let mut selected = 0usize;
-        let mut drawn = self.draw_chooser(title, message, options, selected, width);
+        let mut drawn = self.draw_chooser(title, message, options, selected, width, highlights);
         let result = loop {
             let key = loop {
                 if event::poll(Duration::from_millis(50)).unwrap_or(false) {
@@ -900,7 +963,7 @@ impl Tui {
                 ChooseAction::None => continue,
             }
             self.clear_drawn(drawn);
-            drawn = self.draw_chooser(title, message, options, selected, width);
+            drawn = self.draw_chooser(title, message, options, selected, width, highlights);
         };
         self.clear_drawn(drawn);
         if had_footer {
@@ -1835,6 +1898,49 @@ mod tests {
         assert_eq!(tui.completion().unwrap().items.len(), 2);
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, InputAction::Submit("/model ".to_owned()));
+    }
+
+    #[test]
+    fn chooser_highlights_search_matches() {
+        let mut tui = Tui::new();
+        tui.theme.accent = Some((0, 0, 255));
+        let options = vec![
+            "123 · a NEEDLE in text".to_owned(),
+            "456 · unrelated".to_owned(),
+        ];
+        let highlights = vec![crate::find_ci_matches(&options[0], "needle"), Vec::new()];
+        let lines = tui.chooser_lines(
+            "Resume session",
+            "Sessions matching `needle`",
+            &options,
+            1,
+            80,
+            Some(&highlights),
+        );
+        let matched = lines.iter().find(|line| line.contains("123 ·")).unwrap();
+        assert!(
+            matched.contains(&paint_bold("NEEDLE", tui.theme.accent)),
+            "{matched}"
+        );
+        let unrelated = lines.iter().find(|line| line.contains("456 ·")).unwrap();
+        assert!(!unrelated.contains("\x1b[1"), "{unrelated}");
+
+        let selected_lines = tui.chooser_lines(
+            "Resume session",
+            "Choose",
+            &options,
+            0,
+            80,
+            Some(&highlights),
+        );
+        let selected = selected_lines
+            .iter()
+            .find(|line| line.contains("123 ·"))
+            .unwrap();
+        assert!(
+            selected.starts_with(&paint("▸ 1. ", tui.theme.accent)),
+            "{selected}"
+        );
     }
 
     #[test]

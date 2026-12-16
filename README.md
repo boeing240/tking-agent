@@ -79,7 +79,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 - Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: phase · current · bg N`; the right side shrinks on narrow terminals.
 - During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
 - Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists.
-- `/model` and `/resume` without an argument open a chooser; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.
+- `/model` and `/resume` without an argument open a chooser; `/resume <query>` searches session ids and message text and highlights the match in the chooser; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.
 - Plan mode ends with an `Accept plan` / `Edit plan` / `Cancel` chooser.
 - A turn longer than 15 seconds sends a `Turn finished` notification when the bridge grants `notify`.
 
@@ -93,7 +93,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## Slash commands
 
-`/model [provider]`, `/clear`, `/resume [id]`, `/attach`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
+`/model [provider]`, `/clear`, `/resume [query]`, `/attach`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
 
 Sessions are stored as JSONL under `%APPDATA%\tking-agent\sessions\<project-hash>\`. Memory notes and skills live in `%APPDATA%\tking-agent\memory\` and `%APPDATA%\tking-agent\skills\<name>\SKILL.md`.
 

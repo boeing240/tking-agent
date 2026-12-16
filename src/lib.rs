@@ -224,6 +224,17 @@ impl Agent {
         Ok(())
     }
 
+    fn resume_session(&mut self, id: &str, tui: &mut Tui) {
+        match self.load_session(Some(id)) {
+            Ok(()) => tui.print_line(&format!(
+                "resumed session {} ({} messages)",
+                self.session.id(),
+                self.messages.len()
+            )),
+            Err(err) => tui.print_line(&format!("error: {err}")),
+        }
+    }
+
     pub fn attach_context(&mut self) {
         let Some(bridge) = self.bridge.as_mut() else {
             return;
@@ -436,27 +447,60 @@ impl Agent {
                     match self.choose(tui, "Resume session", "Choose a session to load", &options) {
                         Some(index) => {
                             let id = shown[index].id.clone();
-                            match self.load_session(Some(&id)) {
-                                Ok(()) => tui.print_line(&format!(
-                                    "resumed session {} ({} messages)",
-                                    self.session.id(),
-                                    self.messages.len()
-                                )),
-                                Err(err) => tui.print_line(&format!("error: {err}")),
-                            }
+                            self.resume_session(&id, tui);
                         }
                         None => tui.print_line("no session loaded"),
                     }
                 }
             }
-            SlashCommand::Resume(Some(id)) => match self.load_session(Some(&id)) {
-                Ok(()) => tui.print_line(&format!(
-                    "resumed session {} ({} messages)",
-                    self.session.id(),
-                    self.messages.len()
-                )),
-                Err(err) => tui.print_line(&format!("error: {err}")),
-            },
+            SlashCommand::Resume(Some(query)) => {
+                if Session::exists(&self.root, &query) {
+                    self.resume_session(&query, tui);
+                } else {
+                    let matches = Session::search(&self.root, &query);
+                    if matches.is_empty() {
+                        tui.print_line(&format!("no sessions match `{query}`"));
+                    } else {
+                        let shown: Vec<_> = matches.iter().take(20).collect();
+                        let needle = normalize_whitespace(&query);
+                        let mut options = Vec::with_capacity(shown.len());
+                        let mut highlights = Vec::with_capacity(shown.len());
+                        for item in &shown {
+                            let id = item.info.id.as_str();
+                            let time = session::format_time(item.info.updated);
+                            let count = format!("{} messages", item.info.messages);
+                            let snippet = truncate_chars(item.snippet.trim(), 80);
+                            let option = format!("{id} · {time} · {count} · {snippet}");
+                            let mut ranges = find_ci_matches(id, &needle);
+                            let snippet_offset = id.chars().count()
+                                + 3
+                                + time.chars().count()
+                                + 3
+                                + count.chars().count()
+                                + 3;
+                            ranges.extend(find_ci_matches(&snippet, &needle).into_iter().map(
+                                |(start, end)| (start + snippet_offset, end + snippet_offset),
+                            ));
+                            options.push(option);
+                            highlights.push(ranges);
+                        }
+                        let message = format!("Sessions matching `{query}`");
+                        match self.choose_highlighted(
+                            tui,
+                            "Resume session",
+                            &message,
+                            &options,
+                            Some(&highlights),
+                        ) {
+                            Some(index) => {
+                                let id = shown[index].info.id.clone();
+                                self.resume_session(&id, tui);
+                            }
+                            None => tui.print_line("no session loaded"),
+                        }
+                    }
+                }
+            }
             SlashCommand::Attach => {
                 self.attach_context();
                 tui.print_line(&format_context(
@@ -824,13 +868,24 @@ impl Agent {
         message: &str,
         options: &[String],
     ) -> Option<usize> {
+        self.choose_highlighted(tui, title, message, options, None)
+    }
+
+    fn choose_highlighted(
+        &mut self,
+        tui: &mut Tui,
+        title: &str,
+        message: &str,
+        options: &[String],
+        highlights: Option<&[Vec<(usize, usize)>]>,
+    ) -> Option<usize> {
         if let Some(bridge) = self.bridge.as_mut()
             && let Ok(index) = bridge.dialog_choose(title, message, options)
         {
             return index;
         }
         tui.set_phase("waiting for approval");
-        let result = tui.choose(title, message, options);
+        let result = tui.choose_highlighted(title, message, options, highlights);
         tui.clear_phase();
         result
     }
@@ -1352,6 +1407,39 @@ fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Dur
     }
 }
 
+pub fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Character ranges of case-insensitive matches of `query` in `text`.
+pub fn find_ci_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = Vec::new();
+    let mut map = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        for lower in ch.to_lowercase() {
+            haystack.push(lower);
+            map.push(index);
+        }
+    }
+    let mut matches = Vec::new();
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        if haystack[offset..offset + needle.len()] == needle[..] {
+            let start = map[offset];
+            let end = map[offset + needle.len() - 1] + 1;
+            matches.push((start, end));
+            offset += needle.len();
+        } else {
+            offset += 1;
+        }
+    }
+    matches
+}
+
 pub fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
@@ -1426,6 +1514,63 @@ mod tests {
         assert_eq!(quote_selection("explain", None), "explain");
         let quoted = quote_selection("explain", Some("a\nb"));
         assert_eq!(quoted, "Selected text from the pane:\n> a\n> b\n\nexplain");
+    }
+
+    #[test]
+    fn resume_exact_id_loads_and_missing_query_leaves_the_session() {
+        let root = std::env::temp_dir().join(format!("tking-agent-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("alpha session")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = Session::new(&root).unwrap();
+        second.append(&Message::user("beta session")).unwrap();
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.default_provider = "local".to_owned();
+        let config_path = root.join("config.json");
+        let provider = provider::create(&config, "local").unwrap();
+        let session = Session::open(&root, first.id()).unwrap();
+        let messages = session.load().unwrap();
+        let mut agent = Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "local".to_owned(),
+            provider,
+            root: root.clone(),
+            session,
+            messages,
+            bridge: None,
+            permissions: PermissionEngine::new(config),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.clone()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        };
+        let mut tui = Tui::new();
+        assert!(agent.handle_slash(&format!("/resume {}", second.id()), &mut tui));
+        assert_eq!(agent.session.id(), second.id());
+        assert_eq!(agent.messages, vec![Message::user("beta session")]);
+
+        assert!(agent.handle_slash("/resume no-such-query", &mut tui));
+        assert_eq!(agent.session.id(), second.id());
+        assert_eq!(agent.messages, vec![Message::user("beta session")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
