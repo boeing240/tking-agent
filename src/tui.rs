@@ -335,7 +335,7 @@ impl Tui {
 
     pub fn tick(&mut self) {
         self.tick_count += 1;
-        if self.footer_drawn && self.tick_count % 5 == 0 {
+        if self.footer_drawn && self.tick_count.is_multiple_of(5) {
             self.refresh_footer();
         }
     }
