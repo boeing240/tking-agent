@@ -76,7 +76,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## UI
 
-- Status line: left `agent 0.2.0 · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: current · bg N`; the right side shrinks on narrow terminals.
+- Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: current · bg N`; the right side shrinks on narrow terminals.
 - During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
 - Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists.
 - `/model` and `/resume` without an argument open a chooser; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.

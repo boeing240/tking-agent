@@ -806,6 +806,11 @@ impl Agent {
         message: &str,
         options: &[String],
     ) -> Option<usize> {
+        if let Some(bridge) = self.bridge.as_mut()
+            && let Ok(index) = bridge.dialog_choose(title, message, options)
+        {
+            return index;
+        }
         tui.set_phase("waiting for approval");
         let result = tui.choose(title, message, options);
         tui.clear_phase();

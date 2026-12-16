@@ -181,6 +181,22 @@ impl Bridge {
         Ok(result["confirmed"].as_bool().unwrap_or(false))
     }
 
+    pub fn dialog_choose(
+        &mut self,
+        title: &str,
+        message: &str,
+        options: &[String],
+    ) -> Result<Option<usize>, String> {
+        if !self.has_permission("dialogs") {
+            return Err("dialog permission not granted".to_owned());
+        }
+        let result = self.request(
+            "dialog.choose",
+            json!({"title": title, "message": message, "options": options}),
+        )?;
+        Ok(choose_index(&result))
+    }
+
     pub fn notify(&mut self, title: &str, body: &str) -> Result<(), String> {
         if !self.has_permission("notify") {
             return Err("notify permission not granted".to_owned());
@@ -188,6 +204,12 @@ impl Bridge {
         self.request("notify", json!({"title": title, "body": body}))?;
         Ok(())
     }
+}
+
+fn choose_index(value: &Value) -> Option<usize> {
+    value["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
 }
 
 fn io_loop(file: File, jobs: Receiver<Job>, events: Sender<Value>) {
@@ -249,6 +271,15 @@ pub fn summarize_result(value: &Value, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choose_index_reads_the_reply_and_treats_null_as_cancel() {
+        assert_eq!(choose_index(&json!({"index": 2})), Some(2));
+        assert_eq!(choose_index(&json!({"index": 0})), Some(0));
+        assert_eq!(choose_index(&json!({"index": null})), None);
+        assert_eq!(choose_index(&json!({})), None);
+        assert_eq!(choose_index(&json!({"index": -1})), None);
+    }
 
     #[test]
     fn result_summary_truncates_long_json() {
