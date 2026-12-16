@@ -46,6 +46,8 @@ const MIN_COMPACT_KEEP: usize = 4;
 const NOTIFY_AFTER: Duration = Duration::from_secs(15);
 const MAX_TURN_STEPS: usize = 24;
 
+type PendingTask = (usize, String, Arc<dyn Provider>, usize, Instant);
+
 pub fn debug_log(message: &str) {
     if let Ok(path) = std::env::var("TKING_AGENT_DEBUG") {
         use std::io::Write;
@@ -203,6 +205,13 @@ impl Agent {
         self.provider = provider;
         self.provider_name = name.to_owned();
         Ok(())
+    }
+
+    fn task_provider(&self, name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
+        match name {
+            Some(name) if name != self.provider_name => provider::create(&self.config, name),
+            _ => Ok(Arc::clone(&self.provider)),
+        }
     }
 
     pub fn new_session(&mut self) -> Result<(), String> {
@@ -886,7 +895,7 @@ impl Agent {
     fn run_calls(&mut self, calls: &[ToolCall], tui: &mut Tui) -> Vec<(ToolOutcome, Duration)> {
         let mut outcomes: Vec<Option<(ToolOutcome, Duration)>> =
             (0..calls.len()).map(|_| None).collect();
-        let mut parallel: Vec<(usize, String, Instant)> = Vec::new();
+        let mut parallel: Vec<PendingTask> = Vec::new();
         for (index, call) in calls.iter().enumerate() {
             if cancel::requested() {
                 break;
@@ -897,14 +906,25 @@ impl Agent {
                     if call.name == "task" {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                        let prompt = args["prompt"].as_str().unwrap_or_default().to_owned();
-                        if prompt.trim().is_empty() {
-                            outcomes[index] = Some((
-                                ToolOutcome::err("missing `prompt` argument"),
-                                Duration::ZERO,
-                            ));
-                        } else {
-                            parallel.push((index, prompt, Instant::now()));
+                        match task_args(&args) {
+                            Ok((prompt, provider_name, max_steps)) => {
+                                match self.task_provider(provider_name.as_deref()) {
+                                    Ok(provider) => parallel.push((
+                                        index,
+                                        prompt,
+                                        provider,
+                                        max_steps,
+                                        Instant::now(),
+                                    )),
+                                    Err(err) => {
+                                        outcomes[index] =
+                                            Some((ToolOutcome::err(err), Duration::ZERO));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                outcomes[index] = Some((ToolOutcome::err(err), Duration::ZERO));
+                            }
                         }
                     } else {
                         tui.set_phase(&format!("running {}", call.name));
@@ -922,20 +942,19 @@ impl Agent {
         }
         if !parallel.is_empty() {
             tui.set_phase("running task");
-            let provider = Arc::clone(&self.provider);
             let config = self.config.clone();
             let root = self.root.clone();
             let (tx, rx) = mpsc::channel();
             let total = parallel.len();
             let mut starts: HashMap<usize, Instant> = HashMap::new();
-            for (index, prompt, started) in parallel {
+            for (index, prompt, provider, max_steps, started) in parallel {
                 starts.insert(index, started);
-                let provider = Arc::clone(&provider);
                 let config = config.clone();
                 let root = root.clone();
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let outcome = match subagent::run(&prompt, &provider, &config, &root) {
+                    let outcome = match subagent::run(&prompt, &provider, &config, &root, max_steps)
+                    {
                         Ok(text) => ToolOutcome::ok(text),
                         Err(err) => ToolOutcome::err(err),
                     };
@@ -1529,6 +1548,34 @@ enum SummaryOutcome {
 
 pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
     bridge_notify && elapsed >= NOTIFY_AFTER
+}
+
+fn task_args(args: &Value) -> Result<(String, Option<String>, usize), String> {
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if prompt.trim().is_empty() {
+        return Err("missing `prompt` argument".to_owned());
+    }
+    let provider = match args.get("provider") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        }
+        Some(_) => return Err("`provider` must be a string".to_owned()),
+    };
+    let max_steps = match args.get("max_steps") {
+        None | Some(Value::Null) => subagent::DEFAULT_STEPS,
+        Some(value) => value
+            .as_u64()
+            .filter(|steps| *steps > 0)
+            .ok_or_else(|| "`max_steps` must be a positive integer".to_owned())?
+            .min(subagent::MAX_STEPS as u64) as usize,
+    };
+    Ok((prompt, provider, max_steps))
 }
 
 fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Duration) {
@@ -2241,5 +2288,120 @@ mod tests {
         todos[2].status = TodoStatus::Done;
         assert_eq!(todo_badge(&todos).as_deref(), Some("todo 3/4: flat item"));
         assert_eq!(todo_badge(&[]), None);
+    }
+
+    #[test]
+    fn task_args_parse_optional_provider_and_max_steps() {
+        let (prompt, provider, steps) = task_args(&json!({"prompt": "do it"})).unwrap();
+        assert_eq!(prompt, "do it");
+        assert_eq!(provider, None);
+        assert_eq!(steps, 8);
+        let (_, provider, steps) =
+            task_args(&json!({"prompt": "do it", "provider": " other ", "max_steps": 3})).unwrap();
+        assert_eq!(provider.as_deref(), Some("other"));
+        assert_eq!(steps, 3);
+        let (_, provider, steps) =
+            task_args(&json!({"prompt": "do it", "provider": "  ", "max_steps": 100})).unwrap();
+        assert_eq!(provider, None);
+        assert_eq!(steps, 32);
+        assert!(
+            task_args(&json!({"prompt": "  "}))
+                .unwrap_err()
+                .contains("missing `prompt`")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "max_steps": "many"}))
+                .unwrap_err()
+                .contains("`max_steps` must be a positive integer")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "max_steps": 0}))
+                .unwrap_err()
+                .contains("`max_steps` must be a positive integer")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "provider": 3}))
+                .unwrap_err()
+                .contains("`provider` must be a string")
+        );
+    }
+
+    #[test]
+    fn task_provider_resolves_config_name_or_falls_back_to_current() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-task-provider-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        assert!(Arc::ptr_eq(
+            &agent.task_provider(None).unwrap(),
+            &agent.provider
+        ));
+        assert!(Arc::ptr_eq(
+            &agent.task_provider(Some("local")).unwrap(),
+            &agent.provider
+        ));
+        let other = agent.task_provider(Some("other")).unwrap();
+        assert_eq!(other.name(), "other");
+        assert_eq!(other.model(), "other-model");
+        let err = agent.task_provider(Some("nope")).err().unwrap();
+        assert!(err.contains("unknown provider `nope`"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_call_uses_requested_provider_and_reports_bad_args() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-task-call-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let server = crate::provider::tests::serve_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from other\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: format!("http://127.0.0.1:{}", server.port),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        agent
+            .config
+            .permissions
+            .insert("task".to_owned(), Policy::Allow);
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let call = ToolCall {
+            id: "t1".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "provider": "other", "max_steps": 2}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[call], &mut tui);
+        assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        assert_eq!(outcomes[0].0.content, "from other");
+        let captured = server.captured.lock().unwrap().clone();
+        assert!(captured.contains("\"model\":\"other-model\""), "{captured}");
+
+        let unknown = ToolCall {
+            id: "t2".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "provider": "nope"}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[unknown], &mut tui);
+        assert!(outcomes[0].0.is_error);
+        assert!(
+            outcomes[0].0.content.contains("unknown provider `nope`"),
+            "{}",
+            outcomes[0].0.content
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1313,12 +1313,14 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task".to_owned(),
-            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer.".to_owned(),
+            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "description": {"type": "string"}
+                    "description": {"type": "string"},
+                    "provider": {"type": "string", "description": "Provider name from config; defaults to the current provider."},
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum tool steps for the subagent (default 8, max 32)."}
                 },
                 "required": ["prompt"]
             }),

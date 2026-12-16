@@ -11,14 +11,17 @@ use crate::config::{Config, Policy};
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall};
 use crate::tools::{self, BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
 
-const SUBAGENT_STEPS: usize = 8;
+pub const DEFAULT_STEPS: usize = 8;
+pub const MAX_STEPS: usize = 32;
 
 pub fn run(
     prompt: &str,
     provider: &Arc<dyn Provider>,
     config: &Config,
     root: &Path,
+    max_steps: usize,
 ) -> Result<String, String> {
+    let max_steps = max_steps.clamp(1, MAX_STEPS);
     let mut messages = vec![
         Message::system(format!(
             "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
@@ -32,7 +35,7 @@ pub fn run(
     let mut background = BackgroundTasks::default();
     let mut shell = PersistentShell::new(root.to_path_buf());
     let mut last_text = String::new();
-    for _ in 0..SUBAGENT_STEPS {
+    for _ in 0..max_steps {
         if cancel::requested() {
             return Err("cancelled".to_owned());
         }
@@ -74,7 +77,7 @@ pub fn run(
         }
     }
     Ok(if last_text.is_empty() {
-        format!("subagent stopped after {SUBAGENT_STEPS} steps")
+        format!("subagent stopped after {max_steps} steps")
     } else {
         last_text
     })
@@ -222,7 +225,14 @@ mod tests {
             ],
         ]);
         let config = Config::default();
-        let answer = run("what is in a.txt?", &provider, &config, &root).unwrap();
+        let answer = run(
+            "what is in a.txt?",
+            &provider,
+            &config,
+            &root,
+            DEFAULT_STEPS,
+        )
+        .unwrap();
         assert_eq!(answer, "found hello");
         let requests = handle.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -258,7 +268,7 @@ mod tests {
             ],
         ]);
         let config = Config::default();
-        let answer = run("write a file", &provider, &config, &root).unwrap();
+        let answer = run("write a file", &provider, &config, &root, DEFAULT_STEPS).unwrap();
         assert_eq!(answer, "could not write");
         let requests = handle.requests.lock().unwrap();
         let tool_message = requests[1]
@@ -268,6 +278,52 @@ mod tests {
             .unwrap();
         assert!(tool_message.content.contains("needs approval"));
         assert!(!root.join("x.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tool_turn(id: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: id.to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            }),
+            StreamEvent::Done,
+        ]
+    }
+
+    #[test]
+    fn subagent_stops_after_max_steps() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-subagent-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "data\n").unwrap();
+        let (provider, handle) = scripted(vec![tool_turn("c1"), tool_turn("c2")]);
+        let config = Config::default();
+        assert_eq!(DEFAULT_STEPS, 8);
+        assert_eq!(MAX_STEPS, 32);
+        let answer = run("keep reading", &provider, &config, &root, 2).unwrap();
+        assert_eq!(answer, "subagent stopped after 2 steps");
+        assert_eq!(handle.requests.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_caps_max_steps_at_32() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-subagent-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "data\n").unwrap();
+        let turns = (0..MAX_STEPS)
+            .map(|i| tool_turn(&format!("c{i}")))
+            .collect();
+        let (provider, handle) = scripted(turns);
+        let config = Config::default();
+        let answer = run("keep reading", &provider, &config, &root, 100).unwrap();
+        assert_eq!(answer, "subagent stopped after 32 steps");
+        assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

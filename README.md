@@ -87,6 +87,8 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 `read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel subagents), `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, plus `mcp__<server>__<tool>` for configured MCP servers.
 
+`task { prompt, description?, provider?, max_steps? }` runs subagents in parallel with their own context; `provider` selects a configured provider (default: the current one) and `max_steps` limits tool steps (default 8, max 32).
+
 `ask_user { question, options?, allow_free_text? }` asks the user: with `options` it opens a chooser (plus `Other…` when free text is allowed), without options it reads a line of text.
 
 `todo` takes `phases: [{ name, items }]` or the older `items` array to replace the list, or `updates: [{ text, status }]` to change statuses in place without rewriting the list. Items are `{ text, status }` with `status` one of `pending`, `in_progress`, `done`; legacy `done: true` is read as done. `/todos` groups items by phase.
