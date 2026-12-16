@@ -576,10 +576,29 @@ impl Agent {
             if calls.is_empty() {
                 if self.plan_mode {
                     tui.print_line("[plan mode] accept the plan to execute it");
-                    let options = ["Execute plan".to_owned(), "Keep planning".to_owned()];
-                    if self.choose(tui, "Plan ready", "Execute the plan?", &options) == Some(0) {
-                        self.plan_mode = false;
-                        return self.run_turn_inner("Proceed with the plan.", tui);
+                    let options = PLAN_OPTIONS.map(str::to_owned);
+                    let index = self.choose(
+                        tui,
+                        "Plan ready",
+                        "Accept the plan, edit it, or cancel?",
+                        &options,
+                    );
+                    let choice = apply_plan_choice(&mut self.plan_mode, index);
+                    match choice {
+                        PlanChoice::Accept => {
+                            return self.run_turn_inner("Proceed with the plan.", tui);
+                        }
+                        PlanChoice::Edit => {
+                            tui.set_input_hint("Describe what to add or change in the plan");
+                            tui.print_line(
+                                "[plan mode] tell me what to add or change in the plan, then send",
+                            );
+                            return Ok(());
+                        }
+                        PlanChoice::Cancel => {
+                            tui.print_line("[plan mode] plan not accepted; still in plan mode");
+                            return Ok(());
+                        }
                     }
                 }
                 return Ok(());
@@ -1161,6 +1180,26 @@ pub fn todo_badge(todos: &[TodoItem]) -> Option<String> {
     Some(label)
 }
 
+const PLAN_OPTIONS: [&str; 3] = ["Accept plan", "Edit plan", "Cancel"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanChoice {
+    Accept,
+    Edit,
+    Cancel,
+}
+
+fn apply_plan_choice(plan_mode: &mut bool, index: Option<usize>) -> PlanChoice {
+    match index {
+        Some(0) => {
+            *plan_mode = false;
+            PlanChoice::Accept
+        }
+        Some(1) => PlanChoice::Edit,
+        _ => PlanChoice::Cancel,
+    }
+}
+
 pub fn is_read_only(name: &str) -> bool {
     matches!(
         name,
@@ -1387,6 +1426,32 @@ mod tests {
         assert_eq!(quote_selection("explain", None), "explain");
         let quoted = quote_selection("explain", Some("a\nb"));
         assert_eq!(quoted, "Selected text from the pane:\n> a\n> b\n\nexplain");
+    }
+
+    #[test]
+    fn plan_choice_accepts_edits_and_cancels() {
+        assert_eq!(PLAN_OPTIONS, ["Accept plan", "Edit plan", "Cancel"]);
+        let mut plan_mode = true;
+        assert_eq!(
+            apply_plan_choice(&mut plan_mode, Some(0)),
+            PlanChoice::Accept
+        );
+        assert!(!plan_mode);
+
+        let mut plan_mode = true;
+        assert_eq!(apply_plan_choice(&mut plan_mode, Some(1)), PlanChoice::Edit);
+        assert!(plan_mode);
+
+        let mut plan_mode = true;
+        assert_eq!(
+            apply_plan_choice(&mut plan_mode, Some(2)),
+            PlanChoice::Cancel
+        );
+        assert!(plan_mode);
+
+        let mut plan_mode = true;
+        assert_eq!(apply_plan_choice(&mut plan_mode, None), PlanChoice::Cancel);
+        assert!(plan_mode);
     }
 
     #[test]

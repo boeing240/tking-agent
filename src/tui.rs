@@ -226,6 +226,7 @@ pub struct Tui {
     pub status_plan: bool,
     pub phase: Option<Phase>,
     pub input: String,
+    pub input_hint: Option<String>,
     pub cursor: usize,
     pub providers: Vec<String>,
     pub sessions: Vec<(String, String)>,
@@ -261,6 +262,7 @@ impl Tui {
             status_plan: false,
             phase: None,
             input: String::new(),
+            input_hint: None,
             cursor: 0,
             providers: Vec::new(),
             sessions: Vec::new(),
@@ -596,8 +598,9 @@ impl Tui {
         text.push_str(&paint(&self.prompt, self.theme.accent));
         if self.input.is_empty() {
             let prompt_width: usize = self.prompt.chars().map(char_width).sum();
+            let hint = self.input_hint.as_deref().unwrap_or(PLACEHOLDER);
             let (placeholder, placeholder_width) =
-                truncate_cells(PLACEHOLDER, width.saturating_sub(prompt_width));
+                truncate_cells(hint, width.saturating_sub(prompt_width));
             if placeholder_width > 0 {
                 text.push_str(&paint(&placeholder, self.theme.dim));
             }
@@ -906,6 +909,10 @@ impl Tui {
         result
     }
 
+    pub fn set_input_hint(&mut self, hint: &str) {
+        self.input_hint = Some(hint.to_owned());
+    }
+
     pub fn completion(&self) -> Option<&CompletionState> {
         self.completion.as_ref()
     }
@@ -1087,6 +1094,7 @@ impl Tui {
                 self.stashed.clear();
                 self.completion = None;
                 if !text.trim().is_empty() {
+                    self.input_hint = None;
                     if self.history.last().map(String::as_str) != Some(text.as_str()) {
                         self.history.push(text.clone());
                     }
@@ -1852,5 +1860,21 @@ mod tests {
         type_text(&mut tui, "x");
         let draw = tui.live_draw_sequence(80);
         assert!(!draw.contains("Enter send"), "{draw}");
+    }
+
+    #[test]
+    fn input_hint_replaces_the_placeholder_until_submit() {
+        let mut tui = Tui::new();
+        tui.set_input_hint("Describe what to add to the plan");
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("Describe what to add to the plan"), "{draw}");
+        assert!(!draw.contains("Enter send"), "{draw}");
+        type_text(&mut tui, "add tests");
+        let draw = tui.live_draw_sequence(80);
+        assert!(!draw.contains("Describe what to add to the plan"), "{draw}");
+        tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("Enter send"), "{draw}");
+        assert!(tui.input_hint.is_none());
     }
 }
