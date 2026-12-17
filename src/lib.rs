@@ -4318,7 +4318,7 @@ mod tests {
             .insert("shell".to_owned(), Policy::Allow);
         agent.config.hooks.pre_tool.push(HookConfig {
             matcher: "shell".to_owned(),
-            command: "echo \"quoted ok\" & echo Привет & exit /b 1".to_owned(),
+            command: "echo \"quoted ok\" & powershell -NoProfile -Command \"[Console]::OpenStandardOutput().Write([byte[]](0x8f,0xe0,0xa8,0xa2,0xa5,0xe2),0,6)\" & exit /b 1".to_owned(),
             timeout_ms: 5_000,
         });
         agent.permissions = PermissionEngine::new(agent.config.clone());
