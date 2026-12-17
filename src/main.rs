@@ -10,6 +10,9 @@ use crossterm::event::{self, Event, KeyEventKind};
 const HELP: &str = "Usage: agent [options]\n\n\
 Options:\n  \
 -c, --continue        resume the latest session for this project\n  \
+    --resume <id|query> resume a session by id or search query\n  \
+    --new             start a new session (default)\n  \
+    --list            list this project's sessions and exit\n  \
     --plan            start in plan mode (read-only tools until accepted)\n  \
     --config <path>   use a config file instead of %APPDATA%\\tking-agent\\config.json\n  \
     --set-key <name>  read an API key from stdin and store it in Windows Credential Manager\n  \
@@ -35,8 +38,11 @@ fn run() -> Result<(), String> {
     let mut options = Options {
         config_path: config::config_path(),
         continue_session: false,
+        resume: None,
+        new_session: false,
         plan_mode: false,
     };
+    let mut list_sessions = false;
     let mut once: Option<String> = None;
     let mut set_key: Option<String> = None;
     let mut delete_key: Option<String> = None;
@@ -48,6 +54,14 @@ fn run() -> Result<(), String> {
             "-h" | "--help" => show_help = true,
             "-V" | "--version" => show_version = true,
             "-c" | "--continue" => options.continue_session = true,
+            "--resume" => {
+                let query = args
+                    .next()
+                    .ok_or_else(|| "--resume needs a session id or query".to_owned())?;
+                options.resume = Some(query);
+            }
+            "--new" => options.new_session = true,
+            "--list" => list_sessions = true,
             "--plan" => options.plan_mode = true,
             "--config" => {
                 let path = args
@@ -82,6 +96,19 @@ fn run() -> Result<(), String> {
     }
     if show_version {
         println!("agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if options.new_session && (options.continue_session || options.resume.is_some()) {
+        return Err("--new cannot be combined with --continue or --resume".to_owned());
+    }
+    if options.resume.is_some() && options.continue_session {
+        return Err("--resume cannot be combined with --continue".to_owned());
+    }
+    if list_sessions {
+        let mut bridge = agent::bridge::Bridge::connect_from_env().ok().flatten();
+        let root = agent::resolve_root(bridge.as_mut());
+        let sessions = agent::display_sessions(&root);
+        print!("{}", agent::session::format_table(&sessions));
         return Ok(());
     }
     if let Some(provider) = set_key {

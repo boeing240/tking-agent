@@ -76,7 +76,24 @@ pub fn debug_log(message: &str) {
 pub struct Options {
     pub config_path: PathBuf,
     pub continue_session: bool,
+    pub resume: Option<String>,
+    pub new_session: bool,
     pub plan_mode: bool,
+}
+
+/// The project root the agent works in: the linked tking pane's cwd when the
+/// bridge provides one, else the current directory.
+pub fn resolve_root(bridge: Option<&mut Bridge>) -> PathBuf {
+    let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(bridge) = bridge
+        && let Some(pane) = bridge.shell_target()
+        && let Ok(value) = bridge.context_pane_on(pane)
+        && let Some(cwd) = value["cwd"].as_str()
+        && Path::new(cwd).is_dir()
+    {
+        root = PathBuf::from(cwd);
+    }
+    root
 }
 
 pub struct Agent {
@@ -134,7 +151,11 @@ impl Agent {
                 .map(str::to_owned);
             context = value;
         }
-        let (session, messages) = if options.continue_session {
+        let (session, messages) = if let Some(query) = options.resume.as_deref() {
+            let session = Session::resolve(&root, query)?;
+            let messages = session.load()?;
+            (session, messages)
+        } else if options.continue_session && !options.new_session {
             match Session::latest(&root) {
                 Some(info) => {
                     let session = Session::open(&root, &info.id)?;
@@ -2495,7 +2516,7 @@ fn session_picker_items(list: &[SessionInfo]) -> Vec<PickerItem> {
 }
 
 /// Sessions in display order: pinned first, then most recently updated.
-fn display_sessions(root: &Path) -> Vec<SessionInfo> {
+pub fn display_sessions(root: &Path) -> Vec<SessionInfo> {
     let mut list = Session::list(root);
     list.sort_by_key(|info| std::cmp::Reverse(info.pinned));
     list
@@ -2596,6 +2617,7 @@ mod tests {
     fn resume_exact_id_loads_and_missing_query_leaves_the_session() {
         let root = std::env::temp_dir().join(format!("tking-agent-resume-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         std::fs::create_dir_all(&root).unwrap();
         let first = Session::new(&root).unwrap();
         first.append(&Message::user("alpha session")).unwrap();
@@ -2646,6 +2668,7 @@ mod tests {
         assert!(agent.handle_slash("/resume no-such-query", &mut tui));
         assert_eq!(agent.session.id(), second.id());
         assert_eq!(agent.messages, vec![Message::user("beta session")]);
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2653,6 +2676,7 @@ mod tests {
     fn rename_pin_and_delete_slash_commands_manage_session_metadata() {
         let root = std::env::temp_dir().join(format!("tking-agent-meta-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         std::fs::create_dir_all(&root).unwrap();
         let first = Session::new(&root).unwrap();
         first.append(&Message::user("alpha session")).unwrap();
@@ -2744,6 +2768,7 @@ mod tests {
         assert!(!Session::exists(&root, first.id()));
         assert_ne!(agent.session.id(), first.id());
         assert!(agent.messages.is_empty());
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2751,6 +2776,7 @@ mod tests {
     fn session_picker_items_filter_by_id_title_and_preview() {
         let root = std::env::temp_dir().join(format!("tking-agent-picker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         std::fs::create_dir_all(&root).unwrap();
         let first = Session::new(&root).unwrap();
         first.append(&Message::user("alpha session")).unwrap();
@@ -2776,6 +2802,7 @@ mod tests {
         assert_eq!(tui::filter_picker(&items, "alpha"), vec![0]);
         assert_eq!(tui::filter_picker(&items, second.id()), vec![1]);
         assert!(tui::filter_picker(&items, "no such session").is_empty());
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2783,6 +2810,7 @@ mod tests {
     fn fork_command_branches_current_or_named_session() {
         let root = std::env::temp_dir().join(format!("tking-agent-fork-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config::sessions_dir(&root));
         std::fs::create_dir_all(&root).unwrap();
         let source = Session::new(&root).unwrap();
         source.append(&Message::user("alpha session")).unwrap();

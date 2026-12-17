@@ -28,6 +28,9 @@ Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane.
 ```
 agent                     # interactive UI
 agent --continue          # resume the latest session for this project
+agent --resume <id|query> # resume an exact session id or the most recent match
+agent --new               # start a new session (default; conflicts with --continue/--resume)
+agent --list              # print this project's sessions and exit
 agent --plan              # start in plan mode (read-only tools until accepted)
 agent --config <path>     # alternate config file
 agent --set-key openai    # read an API key from stdin into Windows Credential Manager

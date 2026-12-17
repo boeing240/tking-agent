@@ -205,6 +205,18 @@ impl Session {
         Session::list(root).into_iter().next()
     }
 
+    /// Opens an exact session id, or the most recent session matching `query`
+    /// by id, title or message text.
+    pub fn resolve(root: &Path, query: &str) -> Result<Session, String> {
+        if Session::exists(root, query) {
+            return Session::open(root, query);
+        }
+        let Some(first) = Session::search(root, query).into_iter().next() else {
+            return Err(format!("no sessions match `{query}`"));
+        };
+        Session::open(root, &first.info.id)
+    }
+
     pub fn meta(root: &Path, id: &str) -> SessionMeta {
         if !valid_id(id) {
             return SessionMeta::default();
@@ -394,6 +406,27 @@ fn truncate(text: &str, limit: usize) -> String {
     }
     let mut out: String = text.chars().take(limit).collect();
     out.push('…');
+    out
+}
+
+pub fn format_table(sessions: &[SessionInfo]) -> String {
+    if sessions.is_empty() {
+        return "no sessions\n".to_owned();
+    }
+    let mut out = format!(
+        "{:<3} {:<16} {:<16} {:>4}  {}\n",
+        "PIN", "ID", "UPDATED", "MSGS", "TITLE"
+    );
+    for info in sessions {
+        let pin = if info.pinned { "★" } else { "" };
+        out.push_str(&format!(
+            "{pin:<3} {:<16} {:<16} {:>4}  {}\n",
+            info.id,
+            format_time(info.updated),
+            info.messages,
+            info.display_title()
+        ));
+    }
     out
 }
 
@@ -659,6 +692,43 @@ mod tests {
         assert!(Session::delete(&root, first.id()).is_err());
         assert!(Session::delete(&root, "../outside").is_err());
         assert!(Session::exists(&root, second.id()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_prefers_exact_ids_and_picks_the_most_recent_query_match() {
+        let root = temp_root("resolve");
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("alpha needle")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = Session::new(&root).unwrap();
+        second.append(&Message::user("beta needle")).unwrap();
+
+        assert_eq!(
+            Session::resolve(&root, first.id()).unwrap().id(),
+            first.id()
+        );
+        assert_eq!(Session::resolve(&root, "needle").unwrap().id(), second.id());
+        assert_eq!(Session::resolve(&root, "alpha").unwrap().id(), first.id());
+        assert!(Session::resolve(&root, "no such text").is_err());
+        assert!(Session::resolve(&root, "../outside").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn table_lists_sessions_with_pin_marker_and_title() {
+        let root = temp_root("table");
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("alpha session")).unwrap();
+        Session::rename(&root, first.id(), "Auth cleanup").unwrap();
+        Session::set_pinned(&root, first.id(), true).unwrap();
+        let table = format_table(&Session::list(&root));
+        assert!(table.starts_with("PIN ID"), "{table}");
+        assert!(table.contains("★"), "{table}");
+        assert!(table.contains(first.id()), "{table}");
+        assert!(table.contains("Auth cleanup"), "{table}");
+        assert!(table.contains("1"), "{table}");
+        assert_eq!(format_table(&[]), "no sessions\n");
         let _ = fs::remove_dir_all(&root);
     }
 
