@@ -828,7 +828,7 @@ impl Agent {
                 return Ok(());
             }
             for (call, (outcome, elapsed)) in calls.iter().zip(outcomes) {
-                render_outcome(tui, &call.name, &outcome, elapsed);
+                render_outcome(tui, call, &outcome, elapsed);
                 let mut content = outcome.content;
                 if content.chars().count() > 16_000 {
                     content = content.chars().take(16_000).collect();
@@ -2166,15 +2166,24 @@ fn hook_detail(output: &str) -> String {
     }
 }
 
-fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Duration) {
+fn render_outcome(tui: &mut Tui, call: &ToolCall, outcome: &ToolOutcome, elapsed: Duration) {
     let color = if outcome.is_error {
         tui.theme.error
     } else {
         tui.theme.dim
     };
-    let (icon, header, preview) = render::tool_result_lines(name, outcome, elapsed);
+    let (icon, header, preview) = render::tool_result_lines(&call.name, outcome, elapsed);
     tui.print_styled(&format!("  {icon} {header}"), color);
-    if !preview.is_empty() {
+    let diff = if outcome.is_error {
+        Vec::new()
+    } else {
+        render::diff_preview(&call.name, &call.arguments, &tui.theme)
+    };
+    if !diff.is_empty() {
+        for line in diff {
+            tui.print_styled(&format!("    {line}"), None);
+        }
+    } else if !preview.is_empty() {
         let indented = preview
             .iter()
             .map(|line| format!("    {line}"))

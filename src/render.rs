@@ -582,6 +582,71 @@ fn parse_diff(content: &str) -> Option<(usize, usize)> {
     Some((added.trim().parse().ok()?, removed.trim().parse().ok()?))
 }
 
+/// Removed and added lines between two texts: the common leading and
+/// trailing lines are trimmed, the rest is reported as removed then added.
+fn line_diff<'a>(old: &'a str, new: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed = old_lines[prefix..old_lines.len() - suffix].to_vec();
+    let added = new_lines[prefix..new_lines.len() - suffix].to_vec();
+    (removed, added)
+}
+
+/// Diff preview lines for `edit` and `write` tool calls: removed lines are
+/// painted red (`- `) and added lines green (`+ `), already ANSI-styled.
+pub fn diff_preview(name: &str, args: &str, theme: &Theme) -> Vec<String> {
+    let value: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let get = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
+    let removed_color = theme.error;
+    let added_color = theme.string.or(theme.accent);
+    let mut raw: Vec<(bool, String)> = Vec::new();
+    match name {
+        "edit" => {
+            let (removed, added) = line_diff(get("old"), get("new"));
+            raw.extend(removed.into_iter().map(|line| (false, format!("- {line}"))));
+            raw.extend(added.into_iter().map(|line| (true, format!("+ {line}"))));
+        }
+        "write" => {
+            raw.extend(
+                get("content")
+                    .lines()
+                    .map(|line| (true, format!("+ {line}"))),
+            );
+        }
+        _ => return Vec::new(),
+    }
+    let total = raw.len();
+    let mut lines: Vec<String> = raw
+        .into_iter()
+        .take(PREVIEW_LINES)
+        .map(|(added, text)| {
+            let text = truncate_chars(&text, PREVIEW_CHARS);
+            paint(&text, if added { added_color } else { removed_color })
+        })
+        .collect();
+    if total > PREVIEW_LINES {
+        lines.push(paint(
+            &format!("… {} more lines", total - PREVIEW_LINES),
+            theme.dim,
+        ));
+    }
+    lines
+}
+
 pub fn tool_result_lines(
     name: &str,
     outcome: &ToolOutcome,
@@ -920,5 +985,78 @@ mod tests {
         let (_, _, preview) = tool_result_lines("grep", &outcome, Duration::from_millis(10));
         assert_eq!(preview.len(), PREVIEW_LINES + 1);
         assert_eq!(preview.last().unwrap(), "… 4 more lines");
+    }
+
+    #[test]
+    fn diff_preview_marks_removed_lines_red_and_added_lines_green() {
+        let theme = theme();
+        let args = serde_json::json!({
+            "path": "src/a.rs",
+            "old": "fn a() {\n    old();\n    keep();\n}",
+            "new": "fn a() {\n    new();\n    keep();\n}"
+        })
+        .to_string();
+        let lines = diff_preview("edit", &args, &theme);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(strip_ansi(&lines[0]), "-     old();");
+        assert!(lines[0].contains("\x1b[38;2;255;0;0m"), "{:?}", lines[0]);
+        assert_eq!(strip_ansi(&lines[1]), "+     new();");
+        assert!(lines[1].contains("\x1b[38;2;0;255;0m"), "{:?}", lines[1]);
+        assert_eq!(visible_width(&lines[0]), "-     old();".chars().count());
+
+        let args = serde_json::json!({"path": "b.txt", "content": "one\ntwo"}).to_string();
+        let lines = diff_preview("write", &args, &theme);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(strip_ansi(&lines[0]), "+ one");
+        assert!(lines[0].contains("\x1b[38;2;0;255;0m"), "{:?}", lines[0]);
+        assert_eq!(strip_ansi(&lines[1]), "+ two");
+
+        let args = serde_json::json!({"command": "echo hi"}).to_string();
+        assert!(diff_preview("shell", &args, &theme).is_empty());
+    }
+
+    #[test]
+    fn diff_preview_trims_context_and_caps_the_preview() {
+        let theme = theme();
+        let args = serde_json::json!({
+            "old": "same\nremoved a\nremoved b\nsame tail",
+            "new": "same\nadded a\nsame tail"
+        })
+        .to_string();
+        let lines = diff_preview("edit", &args, &theme);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["- removed a", "- removed b", "+ added a"]);
+
+        let content: String = (0..9)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let args = serde_json::json!({"content": content}).to_string();
+        let lines = diff_preview("write", &args, &theme);
+        assert_eq!(lines.len(), PREVIEW_LINES + 1);
+        assert_eq!(strip_ansi(lines.last().unwrap()), "… 3 more lines");
+
+        let args = serde_json::json!({"old": "", "new": "a\nb"}).to_string();
+        let lines = diff_preview("edit", &args, &theme);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["+ a", "+ b"]);
+
+        let args = serde_json::json!({"old": "same", "new": "same"}).to_string();
+        assert!(diff_preview("edit", &args, &theme).is_empty());
+
+        let args = serde_json::json!({"old": "a\r\nb", "new": "a\r\nc"}).to_string();
+        let lines = diff_preview("edit", &args, &theme);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["- b", "+ c"]);
+
+        assert!(diff_preview("edit", "{not json", &theme).is_empty());
+        let long = "x".repeat(150);
+        let args = serde_json::json!({"content": long}).to_string();
+        let lines = diff_preview("write", &args, &theme);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("\x1b[38;2;0;255;0m+ "));
+        assert_eq!(strip_ansi(&lines[0]).chars().count(), PREVIEW_CHARS + 1);
+        assert!(strip_ansi(&lines[0]).ends_with('…'));
+        assert!(lines[0].ends_with("\x1b[0m"));
     }
 }
