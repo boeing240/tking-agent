@@ -241,6 +241,11 @@ fn run() -> Result<(), String> {
                             agent.update_status(&mut tui);
                             tui.draw_live();
                         }
+                        InputAction::Browse { search, scroll_up } => {
+                            tui.browse_transcript(search, scroll_up);
+                            agent.update_status(&mut tui);
+                            tui.draw_live();
+                        }
                         InputAction::Exit => exit = true,
                     }
                 }

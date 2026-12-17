@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod cancel;
 pub mod config;
+pub mod input;
 pub mod instructions;
 pub mod lsp;
 pub mod mcp;
@@ -33,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
 use crate::config::{Config, HookConfig, Policy};
+use crate::input::ctrl_letter;
 use crate::lsp::LspManager;
 use crate::mcp::McpManager;
 use crate::permission::PermissionEngine;
@@ -1051,11 +1053,7 @@ impl Agent {
                     cancelled = true;
                     break;
                 }
-                if key.code == KeyCode::Char('c')
-                    && key
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL)
-                {
+                if ctrl_letter(&key) == Some('c') {
                     cancel_flag.store(true, Ordering::SeqCst);
                     cancelled = true;
                     self.quit_requested = true;
@@ -2575,6 +2573,7 @@ pub fn input_action_name(action: &InputAction) -> &'static str {
         InputAction::Submit(_) => "submit",
         InputAction::Cancel => "cancel",
         InputAction::Exit => "exit",
+        InputAction::Browse { .. } => "browse",
     }
 }
 

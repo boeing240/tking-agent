@@ -29,21 +29,39 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 }
 
 pub fn strip_ansi(text: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
                 chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
+                for next in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&next) {
                         break;
                     }
                 }
             }
-            continue;
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
         }
-        out.push(ch);
     }
     out
 }
@@ -868,6 +886,16 @@ mod tests {
             "fn main() {}".chars().count()
         );
         assert!(!md.in_code());
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_two_byte_escapes() {
+        assert_eq!(strip_ansi("\x1b[38;2;1;2;3mhi\x1b[0m!"), "hi!");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("\x1b[2~text"), "text");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip_ansi("a\x1b]8;;http://x\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("\x1b7text"), "text");
     }
 
     #[test]

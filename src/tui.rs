@@ -3,16 +3,19 @@ use std::io::{Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::{MoveRight, MoveToColumn, MoveUp};
+use crossterm::cursor::{Hide, MoveRight, MoveTo, MoveToColumn, MoveUp, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
 };
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 
 use crate::config;
-use crate::render::{MarkdownLite, format_elapsed, spinner_frame};
+use crate::input::ctrl_letter;
+use crate::render::{MarkdownLite, format_elapsed, spinner_frame, strip_ansi};
 use crate::slash;
 
 type Rgb = (u8, u8, u8);
@@ -131,6 +134,7 @@ pub enum InputAction {
     Submit(String),
     Cancel,
     Exit,
+    Browse { search: bool, scroll_up: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +178,13 @@ pub enum PickerAction {
 }
 
 pub fn picker_action(key: &KeyEvent) -> PickerAction {
+    if let Some(letter) = ctrl_letter(key) {
+        return match letter {
+            'u' => PickerAction::Clear,
+            'c' => PickerAction::Cancel,
+            _ => PickerAction::None,
+        };
+    }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Up => PickerAction::Up,
@@ -183,8 +194,6 @@ pub fn picker_action(key: &KeyEvent) -> PickerAction {
         KeyCode::Enter => PickerAction::Confirm,
         KeyCode::Esc => PickerAction::Cancel,
         KeyCode::Backspace => PickerAction::Backspace,
-        KeyCode::Char('u') | KeyCode::Char('U') if control => PickerAction::Clear,
-        KeyCode::Char('c') | KeyCode::Char('C') if control => PickerAction::Cancel,
         KeyCode::Char(ch) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
             PickerAction::Char(ch)
         }
@@ -376,6 +385,60 @@ fn truncate_cells(text: &str, width: usize) -> (String, usize) {
     (plain, used)
 }
 
+/// Splits one logical line into terminal-width rows.
+fn wrap_line(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cell = char_width(ch);
+        if cell == 0 {
+            row.push(ch);
+            continue;
+        }
+        if used + cell > width && used > 0 {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        if cell > width {
+            row.push(' ');
+            used = width;
+            continue;
+        }
+        row.push(ch);
+        used += cell;
+    }
+    rows.push(row);
+    rows
+}
+
+/// Cleans one transcript line: strips ANSI/OSC sequences, expands tabs to
+/// the next 8-column stop, and drops CR and other control characters.
+fn sanitize_line(text: &str) -> String {
+    let plain = strip_ansi(text);
+    let mut out = String::with_capacity(plain.len());
+    let mut col = 0usize;
+    for ch in plain.chars() {
+        match ch {
+            '\t' => {
+                let spaces = 8 - (col % 8);
+                for _ in 0..spaces {
+                    out.push(' ');
+                }
+                col += spaces;
+            }
+            '\r' => {}
+            ch if ch.is_control() => {}
+            ch => {
+                out.push(ch);
+                col += char_width(ch);
+            }
+        }
+    }
+    out
+}
+
 fn is_bg_badge(part: &str) -> bool {
     let count = part
         .strip_prefix("bg ")
@@ -409,6 +472,173 @@ const COMPLETION_VISIBLE: usize = 6;
 const PICKER_VISIBLE: usize = 10;
 const PLACEHOLDER: &str = "Enter send · Shift+Enter newline · / commands";
 
+/// Scroll and search state over the printed transcript, wrapped to the
+/// terminal width.
+struct TranscriptView {
+    rows: Vec<String>,
+    offset: usize,
+    viewport: usize,
+    query: String,
+    searching: bool,
+    matches: Vec<usize>,
+    active: Option<usize>,
+}
+
+impl TranscriptView {
+    fn new(lines: &[String], width: usize, viewport: usize) -> TranscriptView {
+        let mut rows = Vec::new();
+        for line in lines {
+            rows.extend(wrap_line(line, width));
+        }
+        TranscriptView {
+            rows,
+            offset: 0,
+            viewport: viewport.max(1),
+            query: String::new(),
+            searching: false,
+            matches: Vec::new(),
+            active: None,
+        }
+    }
+
+    fn max_offset(&self) -> usize {
+        self.rows.len().saturating_sub(self.viewport)
+    }
+
+    fn clamp(&mut self) {
+        self.offset = self.offset.min(self.max_offset());
+    }
+
+    fn scroll_up(&mut self, rows: usize) {
+        self.offset = self.offset.saturating_sub(rows);
+    }
+
+    fn scroll_down(&mut self, rows: usize) {
+        self.offset = (self.offset + rows).min(self.max_offset());
+    }
+
+    fn jump_to(&mut self, row: usize) {
+        self.offset = row.saturating_sub(self.viewport / 2);
+        self.clamp();
+    }
+
+    fn collect_matches(&mut self) {
+        self.matches.clear();
+        self.active = None;
+        let needle = self.query.trim();
+        if needle.is_empty() {
+            return;
+        }
+        for (row, text) in self.rows.iter().enumerate() {
+            if !crate::find_ci_matches(text, needle).is_empty() {
+                self.matches.push(row);
+            }
+        }
+    }
+
+    fn refresh_matches(&mut self) {
+        self.collect_matches();
+        if self.matches.is_empty() {
+            return;
+        }
+        let index = self
+            .matches
+            .iter()
+            .position(|&row| row >= self.offset)
+            .unwrap_or(0);
+        self.active = Some(index);
+        self.jump_to(self.matches[index]);
+    }
+
+    fn rebuild(&mut self, lines: &[String], width: usize, viewport: usize) {
+        let offset = self.offset;
+        let query = std::mem::take(&mut self.query);
+        let searching = self.searching;
+        *self = TranscriptView::new(lines, width, viewport);
+        self.query = query;
+        self.searching = searching;
+        self.offset = offset.min(self.max_offset());
+        self.refresh_matches();
+    }
+
+    fn step_match(&mut self, delta: isize) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let len = self.matches.len() as isize;
+        let current = self.active.map(|index| index as isize).unwrap_or(0);
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.active = Some(next);
+        self.jump_to(self.matches[next]);
+    }
+
+    fn active_row(&self) -> Option<usize> {
+        self.active
+            .and_then(|index| self.matches.get(index))
+            .copied()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagerOutcome {
+    Continue,
+    Close,
+}
+
+fn apply_pager_key(key: &KeyEvent, view: &mut TranscriptView) -> PagerOutcome {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let ctrl = ctrl_letter(key);
+    if view.searching {
+        match key.code {
+            KeyCode::Esc => {
+                view.query.clear();
+                view.refresh_matches();
+                view.searching = false;
+            }
+            KeyCode::Enter => view.searching = false,
+            KeyCode::Backspace => {
+                view.query.pop();
+                view.refresh_matches();
+            }
+            KeyCode::Char(_) if ctrl == Some('c') => return PagerOutcome::Close,
+            KeyCode::Char(ch) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                view.query.push(ch);
+                view.refresh_matches();
+            }
+            _ => {}
+        }
+        return PagerOutcome::Continue;
+    }
+    match key.code {
+        KeyCode::Esc => return PagerOutcome::Close,
+        KeyCode::Char(_) if ctrl == Some('c') => return PagerOutcome::Close,
+        KeyCode::Char('q') | KeyCode::Char('й') | KeyCode::Char('Й') if !control => {
+            return PagerOutcome::Close;
+        }
+        KeyCode::Up => view.scroll_up(1),
+        KeyCode::Down => view.scroll_down(1),
+        KeyCode::PageUp => view.scroll_up(view.viewport),
+        KeyCode::PageDown => view.scroll_down(view.viewport),
+        KeyCode::Home => view.offset = 0,
+        KeyCode::End => view.offset = view.max_offset(),
+        KeyCode::Char('/') if !control => {
+            view.searching = true;
+            view.query.clear();
+            view.refresh_matches();
+        }
+        KeyCode::Char(_) if ctrl == Some('f') => {
+            view.searching = true;
+            view.query.clear();
+            view.refresh_matches();
+        }
+        KeyCode::Char('n') | KeyCode::Char('т') if !control => view.step_match(1),
+        KeyCode::Char('N') | KeyCode::Char('Т') if !control => view.step_match(-1),
+        KeyCode::Enter => view.step_match(1),
+        _ => {}
+    }
+    PagerOutcome::Continue
+}
+
 pub struct Tui {
     pub theme: Theme,
     pub prompt: String,
@@ -437,6 +667,7 @@ pub struct Tui {
     markdown: MarkdownLite,
     completion: Option<CompletionState>,
     completion_dismissed: Option<String>,
+    transcript: Vec<String>,
 }
 
 impl Default for Tui {
@@ -475,6 +706,7 @@ impl Tui {
             markdown: MarkdownLite::new(),
             completion: None,
             completion_dismissed: None,
+            transcript: Vec::new(),
         }
     }
 
@@ -905,7 +1137,24 @@ impl Tui {
         self.draw_footer();
     }
 
+    fn record_text(&mut self, text: &str) {
+        for line in text.split('\n') {
+            self.transcript.push(sanitize_line(line));
+        }
+    }
+
+    fn record_stream(&mut self, rendered: &str) {
+        if rendered.is_empty() {
+            return;
+        }
+        let text = rendered.strip_suffix('\n').unwrap_or(rendered);
+        for line in text.split('\n') {
+            self.transcript.push(sanitize_line(line));
+        }
+    }
+
     pub fn print_line(&mut self, text: &str) {
+        self.record_text(text);
         let converted = text.replace('\n', "\r\n");
         if self.turn_active {
             self.write_turn_line(&converted);
@@ -916,6 +1165,7 @@ impl Tui {
     }
 
     pub fn print_styled(&mut self, text: &str, color: Option<Rgb>) {
+        self.record_text(text);
         let converted = text.replace('\n', "\r\n");
         if self.turn_active {
             self.write_turn_line(&paint(&converted, color));
@@ -929,6 +1179,7 @@ impl Tui {
         if self.turn_active {
             self.clear_footer();
             let rendered = self.markdown.feed(text, &self.theme);
+            self.record_stream(&rendered);
             if !rendered.is_empty() {
                 let width = self.terminal_width().max(1);
                 let converted = self.advance_stream(&rendered, width);
@@ -939,6 +1190,7 @@ impl Tui {
         }
         self.clear_live();
         let rendered = self.markdown.feed(text, &self.theme);
+        self.record_stream(&rendered);
         let converted = rendered.replace('\n', "\r\n");
         self.write_out(&converted);
     }
@@ -947,6 +1199,7 @@ impl Tui {
         if self.turn_active {
             self.clear_footer();
             let flushed = self.markdown.flush(&self.theme);
+            self.record_stream(&flushed);
             if !flushed.is_empty() {
                 let width = self.terminal_width().max(1);
                 let converted = self.advance_stream(&flushed, width);
@@ -960,6 +1213,7 @@ impl Tui {
             return;
         }
         let flushed = self.markdown.flush(&self.theme);
+        self.record_stream(&flushed);
         if !flushed.is_empty() {
             self.write_out(&flushed.replace('\n', "\r\n"));
         }
@@ -1262,6 +1516,133 @@ impl Tui {
         result
     }
 
+    fn transcript_lines(&self, view: &TranscriptView, width: usize, height: usize) -> Vec<String> {
+        let total = view.rows.len();
+        let start = view.offset.min(total);
+        let end = (start + view.viewport).min(total);
+        let position = if total == 0 {
+            "empty".to_owned()
+        } else {
+            format!("{}-{} of {total}", start + 1, end)
+        };
+        let needle = view.query.trim();
+        let chrome = height >= 3;
+        let mut lines = Vec::new();
+        if chrome {
+            let header = if needle.is_empty() {
+                format!("transcript · {position}")
+            } else {
+                format!(
+                    "transcript · {position} · /{needle} ({} matches)",
+                    view.matches.len()
+                )
+            };
+            let (header, _) = truncate_cells(&header, width);
+            lines.push(paint(&header, self.theme.accent));
+        }
+        let active = view.active_row();
+        for (row, text) in view.rows.iter().enumerate().take(end).skip(start) {
+            let matches = if needle.is_empty() {
+                Vec::new()
+            } else {
+                crate::find_ci_matches(text, needle)
+            };
+            let base = if active == Some(row) {
+                self.theme.dim
+            } else {
+                None
+            };
+            let (clipped, _) = truncate_cells(text, width);
+            lines.push(paint_highlighted(
+                &clipped,
+                base,
+                self.theme.accent,
+                &matches,
+            ));
+        }
+        for _ in end..(start + view.viewport) {
+            lines.push(String::new());
+        }
+        if chrome {
+            let footer = if view.searching {
+                let count = if needle.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {} matches", view.matches.len())
+                };
+                format!("search: {}▏{count}", view.query)
+            } else if needle.is_empty() {
+                "↑/↓ PgUp/PgDn scroll · / or Ctrl+F search · Esc close".to_owned()
+            } else {
+                format!(
+                    "/{needle} · {} matches · n/N next/prev · / new search · Esc close",
+                    view.matches.len()
+                )
+            };
+            let (footer, _) = truncate_cells(&footer, width);
+            lines.push(paint(&footer, self.theme.dim));
+        }
+        lines.truncate(height.max(1));
+        lines
+    }
+
+    fn draw_transcript(&self, view: &TranscriptView, width: usize, height: usize) {
+        let lines = self.transcript_lines(view, width, height);
+        let mut buffer = Vec::new();
+        let _ = execute!(buffer, MoveTo(0, 0));
+        let mut out = String::from_utf8_lossy(&buffer).into_owned();
+        for (index, line) in lines.iter().enumerate() {
+            out.push_str("\r\x1b[K");
+            out.push_str(line);
+            if index + 1 < lines.len() {
+                out.push_str("\r\n");
+            }
+        }
+        self.write_out(&out);
+    }
+
+    /// Opens the scrollback pager over the printed transcript on the alternate
+    /// screen. PageUp opens it scrolled up one page; Ctrl+F opens the search
+    /// prompt. Esc returns to the prompt.
+    pub fn browse_transcript(&mut self, start_search: bool, scroll_up: bool) {
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let mut width = (cols as usize).max(1);
+        let mut height = (rows as usize).max(1);
+        let mut view =
+            TranscriptView::new(&self.transcript, width, height.saturating_sub(2).max(1));
+        view.offset = view.max_offset();
+        if scroll_up {
+            view.scroll_up(view.viewport);
+        }
+        view.searching = start_search;
+        let mut screen = stdout();
+        let _ = execute!(screen, EnterAlternateScreen, Hide);
+        self.draw_transcript(&view, width, height);
+        loop {
+            let key = loop {
+                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                    match event::read() {
+                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
+                        Ok(Event::Resize(cols, rows)) => {
+                            width = (cols as usize).max(1);
+                            height = (rows as usize).max(1);
+                            view.rebuild(&self.transcript, width, height.saturating_sub(2).max(1));
+                            self.draw_transcript(&view, width, height);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            if apply_pager_key(&key, &mut view) == PagerOutcome::Close {
+                break;
+            }
+            self.draw_transcript(&view, width, height);
+        }
+        let mut screen = stdout();
+        let _ = execute!(screen, Show, LeaveAlternateScreen);
+        let _ = screen.flush();
+    }
+
     pub fn set_input_hint(&mut self, hint: &str) {
         self.input_hint = Some(hint.to_owned());
     }
@@ -1458,6 +1839,7 @@ impl Tui {
 
     fn handle_key_inner(&mut self, key: KeyEvent) -> InputAction {
         let modifiers = key.modifiers;
+        let ctrl = ctrl_letter(&key);
         match key.code {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
                 self.insert_char('\n');
@@ -1501,19 +1883,31 @@ impl Tui {
                     InputAction::None
                 }
             }
-            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => InputAction::Exit,
-            KeyCode::Char('w') if modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(_) if ctrl == Some('c') => InputAction::Exit,
+            KeyCode::Char(_) if ctrl == Some('w') => {
                 self.delete_word_before();
                 InputAction::None
             }
-            KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(_) if ctrl == Some('u') => {
                 self.delete_to_line_start();
                 InputAction::None
             }
-            KeyCode::Char('k') if modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(_) if ctrl == Some('k') => {
                 self.delete_to_line_end();
                 InputAction::None
             }
+            KeyCode::PageUp => InputAction::Browse {
+                search: false,
+                scroll_up: true,
+            },
+            KeyCode::PageDown => InputAction::Browse {
+                search: false,
+                scroll_up: false,
+            },
+            KeyCode::Char(_) if ctrl == Some('f') => InputAction::Browse {
+                search: true,
+                scroll_up: false,
+            },
             KeyCode::Left
                 if modifiers.contains(KeyModifiers::CONTROL)
                     || modifiers.contains(KeyModifiers::ALT) =>
@@ -1800,6 +2194,274 @@ mod tests {
         let out = tui.advance_stream("a\nb", 8);
         assert_eq!(out, "a\r\nb");
         assert_eq!(tui.stream_col, 1);
+    }
+
+    #[test]
+    fn transcript_records_printed_and_streamed_lines_without_ansi() {
+        let mut tui = Tui::new();
+        tui.print_line("first\nsecond");
+        tui.print_styled("styled", Some((1, 2, 3)));
+        tui.stream_chunk("stream ");
+        tui.stream_chunk("line\nnext");
+        tui.end_stream();
+        assert_eq!(
+            tui.transcript,
+            vec!["first", "second", "styled", "stream line", "next"]
+        );
+    }
+
+    #[test]
+    fn transcript_lines_sanitize_controls_tabs_and_escapes() {
+        let mut tui = Tui::new();
+        tui.print_line("a\tb\rjunk\x1b[2~text\x1b]0;title\x07ok");
+        tui.print_line("\x1b[2~real");
+        assert_eq!(tui.transcript, vec!["a       bjunktextok", "real"]);
+        let view = TranscriptView::new(&tui.transcript, 5, 3);
+        assert!(
+            view.rows
+                .iter()
+                .all(|row| row.chars().map(char_width).sum::<usize>() <= 5)
+        );
+        let lines = tui.transcript_lines(&view, 5, 3);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert!(
+            plain
+                .iter()
+                .all(|line| !line.contains('\t') && !line.contains('\r'))
+        );
+        assert!(plain.iter().any(|line| line.contains("a    ")));
+    }
+
+    #[test]
+    fn transcript_view_wraps_scrolls_and_searches() {
+        let lines: Vec<String> = (0..20)
+            .map(|index| format!("line {index} needle"))
+            .collect();
+        let mut view = TranscriptView::new(&lines, 40, 5);
+        assert_eq!(view.rows.len(), 20);
+        assert_eq!(view.max_offset(), 15);
+        view.offset = view.max_offset();
+        view.scroll_up(5);
+        assert_eq!(view.offset, 10);
+        view.scroll_down(100);
+        assert_eq!(view.offset, 15);
+        view.jump_to(10);
+        assert_eq!(view.offset, 8);
+        view.offset = 15;
+        view.query = "NEEDLE".to_owned();
+        view.refresh_matches();
+        assert_eq!(view.matches, (0..20).collect::<Vec<_>>());
+        assert_eq!(view.active, Some(15));
+        assert_eq!(view.offset, 13);
+        view.step_match(-1);
+        assert_eq!(view.active, Some(14));
+        view.step_match(1);
+        assert_eq!(view.active, Some(15));
+        view.step_match(10);
+        assert_eq!(view.active, Some(5));
+        view.query = "nothing".to_owned();
+        view.refresh_matches();
+        assert!(view.matches.is_empty());
+        assert_eq!(view.active, None);
+    }
+
+    #[test]
+    fn pager_keys_scroll_search_and_close() {
+        let lines: Vec<String> = (0..30).map(|index| format!("row {index}")).collect();
+        let mut view = TranscriptView::new(&lines, 20, 5);
+        view.offset = view.max_offset();
+        fn press(view: &mut TranscriptView, code: KeyCode, mods: KeyModifiers) -> PagerOutcome {
+            apply_pager_key(&key(code, mods), view)
+        }
+        assert_eq!(
+            press(&mut view, KeyCode::PageUp, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 20);
+        assert_eq!(
+            press(&mut view, KeyCode::Home, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 0);
+        assert_eq!(
+            press(&mut view, KeyCode::End, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 25);
+        assert_eq!(
+            press(&mut view, KeyCode::Up, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 24);
+        assert_eq!(
+            press(&mut view, KeyCode::Down, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 25);
+        assert_eq!(
+            press(&mut view, KeyCode::PageUp, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 20);
+        assert_eq!(
+            press(&mut view, KeyCode::PageDown, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.offset, 25);
+        assert_eq!(
+            press(&mut view, KeyCode::Char('/'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert!(view.searching);
+        assert_eq!(
+            press(&mut view, KeyCode::Char('2'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.query, "2");
+        assert_eq!(
+            view.matches,
+            vec![2, 12, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+        );
+        assert_eq!(view.active, Some(7));
+        assert_eq!(
+            press(&mut view, KeyCode::Char('9'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.query, "29");
+        assert_eq!(view.matches, vec![29]);
+        assert_eq!(
+            press(&mut view, KeyCode::Backspace, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_eq!(view.query, "2");
+        assert_eq!(
+            press(&mut view, KeyCode::Enter, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert!(!view.searching);
+        assert_eq!(view.query, "2");
+        let active = view.active_row();
+        assert_eq!(
+            press(&mut view, KeyCode::Char('n'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_ne!(view.active_row(), active);
+        let active = view.active_row();
+        assert_eq!(
+            press(&mut view, KeyCode::Char('т'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_ne!(view.active_row(), active);
+        let active = view.active_row();
+        assert_eq!(
+            press(&mut view, KeyCode::Char('N'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_ne!(view.active_row(), active);
+        let active = view.active_row();
+        assert_eq!(
+            press(&mut view, KeyCode::Char('Т'), KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert_ne!(view.active_row(), active);
+        assert_eq!(
+            press(&mut view, KeyCode::Char('а'), KeyModifiers::CONTROL),
+            PagerOutcome::Continue
+        );
+        assert!(view.searching);
+        assert_eq!(view.query, "");
+        assert_eq!(
+            press(&mut view, KeyCode::Char('с'), KeyModifiers::CONTROL),
+            PagerOutcome::Close
+        );
+        assert!(view.searching);
+        assert_eq!(
+            press(&mut view, KeyCode::Esc, KeyModifiers::NONE),
+            PagerOutcome::Continue
+        );
+        assert!(!view.searching);
+        assert_eq!(
+            press(&mut view, KeyCode::Esc, KeyModifiers::NONE),
+            PagerOutcome::Close
+        );
+        assert_eq!(
+            press(&mut view, KeyCode::Char('й'), KeyModifiers::NONE),
+            PagerOutcome::Close
+        );
+        assert_eq!(
+            press(&mut view, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            PagerOutcome::Close
+        );
+    }
+    #[test]
+    fn page_keys_and_ctrl_f_open_the_transcript() {
+        let mut tui = Tui::new();
+        assert_eq!(
+            tui.handle_key(key(KeyCode::PageUp, KeyModifiers::NONE)),
+            InputAction::Browse {
+                search: false,
+                scroll_up: true
+            }
+        );
+        assert_eq!(
+            tui.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE)),
+            InputAction::Browse {
+                search: false,
+                scroll_up: false
+            }
+        );
+        assert_eq!(
+            tui.handle_key(key(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            InputAction::Browse {
+                search: true,
+                scroll_up: false
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_shortcuts_follow_the_physical_key_on_the_russian_layout() {
+        assert_eq!(
+            ctrl_letter(&key(KeyCode::Char('а'), KeyModifiers::CONTROL)),
+            Some('f')
+        );
+        assert_eq!(
+            ctrl_letter(&key(KeyCode::Char('А'), KeyModifiers::CONTROL)),
+            Some('f')
+        );
+        assert_eq!(
+            ctrl_letter(&key(KeyCode::Char('с'), KeyModifiers::CONTROL)),
+            Some('c')
+        );
+        assert_eq!(
+            ctrl_letter(&key(KeyCode::Char('f'), KeyModifiers::NONE)),
+            None
+        );
+        let mut tui = Tui::new();
+        assert_eq!(
+            tui.handle_key(key(KeyCode::Char('а'), KeyModifiers::CONTROL)),
+            InputAction::Browse {
+                search: true,
+                scroll_up: false
+            }
+        );
+        type_text(&mut tui, "two words");
+        tui.handle_key(key(KeyCode::Char('ц'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "two ");
+        assert_eq!(
+            tui.handle_key(key(KeyCode::Char('с'), KeyModifiers::CONTROL)),
+            InputAction::Exit
+        );
+    }
+
+    #[test]
+    fn transcript_view_wraps_long_and_empty_lines() {
+        let view = TranscriptView::new(&["abcdefghij".to_owned()], 4, 3);
+        assert_eq!(view.rows, vec!["abcd", "efgh", "ij"]);
+        let view = TranscriptView::new(&["".to_owned()], 10, 3);
+        assert_eq!(view.rows, vec![""]);
+        let view = TranscriptView::new(&["日".to_owned()], 1, 3);
+        assert_eq!(view.rows, vec![" "]);
     }
 
     #[test]
@@ -2379,6 +3041,14 @@ mod tests {
         assert_eq!(
             picker_action(&key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
             PickerAction::None
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('г'), KeyModifiers::CONTROL)),
+            PickerAction::Clear
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('с'), KeyModifiers::CONTROL)),
+            PickerAction::Cancel
         );
         assert_eq!(
             picker_action(&key(KeyCode::Tab, KeyModifiers::NONE)),

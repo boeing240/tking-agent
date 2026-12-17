@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+
+use crate::input::ctrl_letter;
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -51,10 +53,7 @@ pub fn poll() -> bool {
     while event::poll(Duration::from_millis(0)).unwrap_or(false) {
         match event::read() {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
+                if is_cancel_key(&key) {
                     set();
                     return true;
                 }
@@ -64,4 +63,36 @@ pub fn poll() -> bool {
         }
     }
     requested()
+}
+
+fn is_cancel_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Esc || ctrl_letter(key) == Some('c')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn cancel_key_matches_esc_and_ctrl_c_in_any_layout() {
+        assert!(is_cancel_key(&key(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(is_cancel_key(&key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(is_cancel_key(&key(
+            KeyCode::Char('с'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_cancel_key(&key(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_cancel_key(&key(KeyCode::Char('c'), KeyModifiers::NONE)));
+    }
 }
