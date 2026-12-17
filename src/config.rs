@@ -289,8 +289,8 @@ impl Config {
             | "lsp_hover" | "ask_user" | "mcp_list_resources" | "mcp_read_resource" => {
                 Policy::Allow
             }
-            "write" | "edit" | "shell" | "task" | "task_send" | "task_cancel" | "bash_kill"
-            | "mcp" | "lsp" | "webfetch" => Policy::Ask,
+            "write" | "edit" | "shell" | "shell_input" | "shell_signal" | "task" | "task_send"
+            | "task_cancel" | "bash_kill" | "mcp" | "lsp" | "webfetch" => Policy::Ask,
             _ => Policy::Ask,
         }
     }

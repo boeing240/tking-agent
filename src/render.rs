@@ -544,6 +544,22 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
             }
             format!("{prefix}{}", one_line(get("command"), 80))
         }
+        "shell_input" => {
+            let text = one_line(get("text"), 80);
+            if text.is_empty() {
+                "poll".to_owned()
+            } else {
+                text
+            }
+        }
+        "shell_signal" => {
+            let signal = get("signal");
+            if signal.is_empty() {
+                "(missing)".to_owned()
+            } else {
+                signal.to_owned()
+            }
+        }
         "edit" | "write" | "read" | "lsp_diagnostics" => one_line(get("path"), 80),
         "lsp_definition" | "lsp_references" | "lsp_hover" => {
             let line = value.get("line").and_then(Value::as_u64).unwrap_or(0);

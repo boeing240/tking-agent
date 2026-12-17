@@ -1951,6 +1951,7 @@ impl Agent {
             "You are the Agent extension inside the tking terminal, working in {}.\n\
              Use the available tools to inspect and change the workspace. Prefer read, glob and grep before editing.\n\
              shell: visible=true runs the command in the linked tking pane where the user sees it; background=true starts a long job; default captures output.\n\
+             shell_input/shell_signal: drive an interactive command in the persistent shell (empty text polls output) and interrupt it.\n\
              task: delegate to a subagent with its own context; background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
              todo: keep a phase plan (phases: [{{name, items}}], each item {{text, status: pending|in_progress|done}}); use updates to change statuses without rewriting the list.\n\
              Keep replies concise and actionable.\n",

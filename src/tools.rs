@@ -346,7 +346,36 @@ fn encode_command(text: &str) -> Vec<u8> {
 }
 
 fn clean_output(bytes: &[u8]) -> String {
-    decode_output(bytes).replace(SHELL_PROMPT, "")
+    strip_prompt_tokens(&decode_output(bytes))
+}
+
+fn strip_prompt_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(SHELL_TOKEN_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + SHELL_TOKEN_PREFIX.len()..];
+        let valid = after.find("__").filter(|&end| {
+            end > 0
+                && after[..end]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'_')
+        });
+        match valid {
+            Some(end) => {
+                rest = &after[end + 2..];
+                if let Some(stripped) = rest.strip_prefix(' ') {
+                    rest = stripped;
+                }
+            }
+            None => {
+                out.push_str(SHELL_TOKEN_PREFIX);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn decode_output(bytes: &[u8]) -> String {
@@ -410,7 +439,8 @@ fn shell_command(root: &Path, command: &str) -> Command {
 }
 
 const SHELL_OUTPUT_LIMIT: usize = 4_000_000;
-const SHELL_PROMPT: &str = "__TK_PROMPT__";
+const SHELL_OUTPUT_SLACK: usize = 256 * 1024;
+const SHELL_TOKEN_PREFIX: &str = "__TK_P_";
 
 struct ShellProcess {
     child: Child,
@@ -423,6 +453,9 @@ pub struct PersistentShell {
     root: PathBuf,
     inner: Option<ShellProcess>,
     counter: u64,
+    prompt_seq: u64,
+    prompt: String,
+    at_prompt: bool,
 }
 
 impl PersistentShell {
@@ -431,6 +464,9 @@ impl PersistentShell {
             root,
             inner: None,
             counter: 0,
+            prompt_seq: 0,
+            prompt: String::new(),
+            at_prompt: false,
         }
     }
 
@@ -441,16 +477,85 @@ impl PersistentShell {
         }
     }
 
-    fn start(&self) -> Result<ShellProcess, String> {
+    fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Some(process) = self.inner.as_mut() else {
+            return Err("shell is not running".to_owned());
+        };
+        let failed = process
+            .stdin
+            .write_all(bytes)
+            .and_then(|_| process.stdin.flush())
+            .is_err();
+        if failed {
+            self.reset();
+            return Err("shell pipe closed; shell restarted".to_owned());
+        }
+        Ok(())
+    }
+
+    fn find_token(&self, token: &str) -> Option<usize> {
+        if token.is_empty() {
+            return None;
+        }
+        let process = self.inner.as_ref()?;
+        let guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .windows(token.len())
+            .position(|window| window == token.as_bytes())
+    }
+
+    fn buffer_len(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map(|process| {
+                process
+                    .output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    fn take_through(&mut self, end: usize) -> Vec<u8> {
+        let Some(process) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let mut guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
+        let take = end.min(guard.len());
+        let bytes = guard[..take].to_vec();
+        guard.drain(..take);
+        bytes
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        let len = self.buffer_len();
+        self.take_through(len)
+    }
+
+    fn next_token(&mut self) -> String {
+        self.prompt_seq += 1;
+        let pid = self.inner.as_ref().map(|process| process.pid).unwrap_or(0);
+        format!("{SHELL_TOKEN_PREFIX}{pid}_{}__", self.prompt_seq)
+    }
+
+    fn reconcile(&mut self) -> Vec<u8> {
+        if self.at_prompt || self.inner.is_none() {
+            return Vec::new();
+        }
+        let token = self.prompt.clone();
+        let Some(pos) = self.find_token(&token) else {
+            return Vec::new();
+        };
+        let bytes = self.take_through(pos + token.len());
+        self.at_prompt = true;
+        bytes[..pos].to_vec()
+    }
+
+    fn start(&mut self) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let mut child = Command::new("cmd")
-            .args([
-                "/Q",
-                "/D",
-                "/V:ON",
-                "/K",
-                "chcp 866>nul & prompt __TK_PROMPT__",
-            ])
+            .args(["/Q", "/D", "/V:ON", "/K", "chcp 866>nul"])
             .current_dir(&self.root)
             .creation_flags(0x0800_0000)
             .stdin(Stdio::piped())
@@ -468,27 +573,35 @@ impl PersistentShell {
             .ok_or_else(|| "shell has no stdout".to_owned())?;
         let output = Arc::new(Mutex::new(Vec::new()));
         spawn_shell_reader(stdout, Arc::clone(&output));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let ready = output
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .windows(SHELL_PROMPT.len())
-                .any(|window| window == SHELL_PROMPT.as_bytes());
-            if ready {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(ShellProcess {
-            pid: child.id(),
+        let pid = child.id();
+        self.inner = Some(ShellProcess {
+            pid,
             child,
             stdin,
             output,
-        })
+        });
+        let token = self.next_token();
+        let line = format!("prompt {token}\r\n");
+        self.write_stdin(&encode_command(&line))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pos) = self.find_token(&token) {
+                let _ = self.take_through(pos + token.len());
+                self.prompt = token;
+                self.at_prompt = true;
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.reset();
+                return Err("shell did not start (no prompt)".to_owned());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn reset(&mut self) {
+        self.at_prompt = false;
+        self.prompt.clear();
         if let Some(mut process) = self.inner.take() {
             kill_tree(&mut process.child);
         }
@@ -502,27 +615,26 @@ impl PersistentShell {
         tick: &mut dyn FnMut(),
     ) -> Result<String, String> {
         if self.inner.is_none() {
-            self.inner = Some(self.start()?);
+            self.start()?;
+        }
+        let prior_text = clean_output(&self.reconcile());
+        if !self.at_prompt {
+            return Err(
+                "shell is busy with an interactive command; use shell_input to send input or shell_signal to interrupt"
+                    .to_owned(),
+            );
         }
         self.counter += 1;
         let pid = self.inner.as_ref().map(|process| process.pid).unwrap_or(0);
         let marker = format!("__TK_END_{pid}_{}__", self.counter);
         let single_line = command.replace("\r\n", " & ").replace('\n', " & ");
-        let command_line = format!("{single_line} 2>&1\r\n");
+        let token = self.next_token();
+        let command_line = format!("prompt {token}& {single_line} 2>&1\r\n");
         let marker_line = format!("echo {marker}!ERRORLEVEL!\r\n");
-        let write_failed = {
-            let process = self.inner.as_mut().expect("shell started");
-            process
-                .stdin
-                .write_all(&encode_command(&command_line))
-                .and_then(|_| process.stdin.write_all(&encode_command(&marker_line)))
-                .and_then(|_| process.stdin.flush())
-                .is_err()
-        };
-        if write_failed {
-            self.reset();
-            return Err("shell pipe closed; shell restarted".to_owned());
-        }
+        self.write_stdin(&encode_command(&command_line))?;
+        self.write_stdin(&encode_command(&marker_line))?;
+        self.prompt = token.clone();
+        self.at_prompt = false;
         let deadline = Instant::now() + timeout;
         loop {
             let parsed = {
@@ -531,15 +643,10 @@ impl PersistentShell {
                 find_marker(&guard, marker.as_bytes())
             };
             if let Some((code, start, consumed)) = parsed {
-                let bytes = {
-                    let process = self.inner.as_mut().expect("shell started");
-                    let mut guard = process.output.lock().unwrap_or_else(|e| e.into_inner());
-                    let take = consumed.min(guard.len());
-                    let out = guard[..start.min(take)].to_vec();
-                    guard.drain(..take);
-                    out
-                };
-                let text = clean_output(&bytes);
+                let bytes = self.take_through(consumed);
+                let mut text = prior_text.clone();
+                text.push_str(&clean_output(&bytes[..start.min(bytes.len())]));
+                self.consume_prompt_after_marker(&token, cancel, tick)?;
                 return Ok(format!(
                     "exit: {code}\n{}",
                     tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
@@ -550,19 +657,10 @@ impl PersistentShell {
                 return Err("cancelled".to_owned());
             }
             if Instant::now() >= deadline {
-                let bytes = self
-                    .inner
-                    .as_ref()
-                    .map(|process| {
-                        process
-                            .output
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    })
-                    .unwrap_or_default();
+                let bytes = self.take_output();
                 self.reset();
-                let text = clean_output(&bytes);
+                let mut text = prior_text.clone();
+                text.push_str(&clean_output(&bytes));
                 return Err(format!(
                     "timed out after {} ms\nexit: -1\n{}",
                     timeout.as_millis(),
@@ -582,14 +680,16 @@ impl PersistentShell {
                 };
                 if let Some((code, start, _)) = marker_found {
                     self.reset();
-                    let text = clean_output(&bytes[..start.min(bytes.len())]);
+                    let mut text = prior_text.clone();
+                    text.push_str(&clean_output(&bytes[..start.min(bytes.len())]));
                     return Ok(format!(
                         "exit: {code}\n{}",
                         tail_chars(text.trim_end_matches(['\r', '\n']), 16_000)
                     ));
                 }
                 self.reset();
-                let text = clean_output(&bytes);
+                let mut text = prior_text.clone();
+                text.push_str(&clean_output(&bytes));
                 return Ok(format!(
                     "exit: {}\n{}",
                     status.code().unwrap_or(-1),
@@ -598,6 +698,245 @@ impl PersistentShell {
             }
             tick();
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn consume_prompt_after_marker(
+        &mut self,
+        token: &str,
+        cancel: &dyn Fn() -> bool,
+        tick: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(pos) = self.find_token(token) {
+                let _ = self.take_through(pos + token.len());
+                self.at_prompt = true;
+                return Ok(());
+            }
+            if cancel() {
+                self.reset();
+                return Err("cancelled".to_owned());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tick();
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The command may have changed PROMPT; re-arm a fresh token at the prompt.
+        let fresh = self.next_token();
+        let line = format!("prompt {fresh}\r\n");
+        self.write_stdin(&encode_command(&line))?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(pos) = self.find_token(&fresh) {
+                let _ = self.take_through(pos + fresh.len());
+                self.prompt = fresh;
+                self.at_prompt = true;
+                return Ok(());
+            }
+            if cancel() {
+                self.reset();
+                return Err("cancelled".to_owned());
+            }
+            if Instant::now() >= deadline {
+                self.reset();
+                return Ok(());
+            }
+            tick();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn input(
+        &mut self,
+        text: &str,
+        enter: bool,
+        wait: Duration,
+        cancel: &dyn Fn() -> bool,
+        tick: &mut dyn FnMut(),
+    ) -> Result<String, String> {
+        if self.inner.is_none() {
+            self.start()?;
+        }
+        let prior = self.reconcile();
+        if text.is_empty() {
+            if self.at_prompt {
+                return Ok(format!(
+                    "status: idle\n{}",
+                    tail_chars(clean_output(&prior).trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            return self.wait_for_prompt(wait, cancel, tick, prior);
+        }
+        if self.at_prompt {
+            if !enter {
+                let raw = encode_command(text);
+                self.write_stdin(&raw)?;
+                self.at_prompt = false;
+                return Ok(format!(
+                    "status: running\n{}",
+                    tail_chars(clean_output(&prior).trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            let token = self.next_token();
+            let line = format!("prompt {token}& {text}\r\n");
+            self.write_stdin(&encode_command(&line))?;
+            self.prompt = token;
+            self.at_prompt = false;
+            return self.wait_for_prompt(wait, cancel, tick, prior);
+        }
+        let mut payload = encode_command(text);
+        if enter {
+            payload.extend_from_slice(b"\r\n");
+        }
+        self.write_stdin(&payload)?;
+        self.wait_for_prompt(wait, cancel, tick, prior)
+    }
+
+    fn wait_for_prompt(
+        &mut self,
+        wait: Duration,
+        cancel: &dyn Fn() -> bool,
+        tick: &mut dyn FnMut(),
+        prior: Vec<u8>,
+    ) -> Result<String, String> {
+        let token = self.prompt.clone();
+        let deadline = Instant::now() + wait;
+        let quiet = Duration::from_millis(250);
+        let mut last_len = 0usize;
+        let mut last_change = Instant::now();
+        loop {
+            if let Some(pos) = self.find_token(&token) {
+                let bytes = self.take_through(pos + token.len());
+                self.at_prompt = true;
+                let mut output = clean_output(&prior);
+                output.push_str(&clean_output(&bytes[..pos]));
+                return Ok(format!(
+                    "status: idle\n{}",
+                    tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            let exited = self
+                .inner
+                .as_mut()
+                .and_then(|process| process.child.try_wait().ok().flatten());
+            if let Some(status) = exited {
+                thread::sleep(Duration::from_millis(20));
+                let bytes = self.take_output();
+                self.reset();
+                let mut output = clean_output(&prior);
+                output.push_str(&clean_output(&bytes));
+                return Ok(format!(
+                    "status: exited ({})\n{}",
+                    status.code().unwrap_or(-1),
+                    tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            let len = self.buffer_len();
+            if len != last_len {
+                last_len = len;
+                last_change = Instant::now();
+            }
+            if cancel() {
+                self.reset();
+                return Err("cancelled".to_owned());
+            }
+            let now = Instant::now();
+            if (len > 0 && now.duration_since(last_change) >= quiet) || now >= deadline {
+                let bytes = self.take_output();
+                let mut output = clean_output(&prior);
+                output.push_str(&clean_output(&bytes));
+                return Ok(format!(
+                    "status: running\n{}",
+                    tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                ));
+            }
+            tick();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn signal(
+        &mut self,
+        signal: &str,
+        grace: Duration,
+        cancel: &dyn Fn() -> bool,
+        tick: &mut dyn FnMut(),
+    ) -> Result<String, String> {
+        match signal {
+            "interrupt" => {
+                if self.inner.is_none() {
+                    return Err("shell is not running".to_owned());
+                }
+                let prior = self.reconcile();
+                if self.at_prompt {
+                    let output = clean_output(&prior);
+                    let output = output.trim_end_matches(['\r', '\n']);
+                    if output.is_empty() {
+                        return Ok("shell is idle".to_owned());
+                    }
+                    return Ok(format!("shell is idle\n{}", tail_chars(output, 16_000)));
+                }
+                let pid = self.inner.as_ref().map(|process| process.pid).unwrap_or(0);
+                let children = child_pids(pid);
+                let killed_children = !children.is_empty();
+                for child in children {
+                    kill_tree_pid(child);
+                }
+                let token = self.prompt.clone();
+                let deadline = Instant::now() + grace;
+                loop {
+                    if let Some(pos) = self.find_token(&token) {
+                        let bytes = self.take_through(pos + token.len());
+                        self.at_prompt = true;
+                        let mut output = clean_output(&prior);
+                        output.push_str(&clean_output(&bytes[..pos]));
+                        let message = if killed_children {
+                            "interrupted; shell is at the prompt"
+                        } else {
+                            "shell is idle"
+                        };
+                        return Ok(format!(
+                            "{message}\n{}",
+                            tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                        ));
+                    }
+                    if cancel() {
+                        self.reset();
+                        return Err("cancelled".to_owned());
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tick();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let bytes = self.take_output();
+                self.reset();
+                let mut output = clean_output(&prior);
+                output.push_str(&clean_output(&bytes));
+                Ok(format!(
+                    "interrupted; killed the shell and its children (it restarts on the next call)\n{}",
+                    tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                ))
+            }
+            "kill" => {
+                if self.inner.is_none() {
+                    return Ok("shell is not running".to_owned());
+                }
+                let prior = self.reconcile();
+                let bytes = self.take_output();
+                self.reset();
+                let mut output = clean_output(&prior);
+                output.push_str(&clean_output(&bytes));
+                Ok(format!(
+                    "killed the shell and its children (it restarts on the next call)\n{}",
+                    tail_chars(output.trim_end_matches(['\r', '\n']), 16_000)
+                ))
+            }
+            other => Err(format!("unknown signal `{other}` (use interrupt or kill)")),
         }
     }
 }
@@ -615,16 +954,56 @@ fn spawn_shell_reader(mut reader: impl Read + Send + 'static, output: Arc<Mutex<
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if let Ok(mut guard) = output.lock()
-                        && guard.len() < SHELL_OUTPUT_LIMIT
-                    {
-                        let room = SHELL_OUTPUT_LIMIT - guard.len();
-                        guard.extend_from_slice(&buffer[..read.min(room)]);
+                    if let Ok(mut guard) = output.lock() {
+                        guard.extend_from_slice(&buffer[..read]);
+                        if guard.len() > SHELL_OUTPUT_LIMIT + SHELL_OUTPUT_SLACK {
+                            let excess = guard.len() - SHELL_OUTPUT_LIMIT;
+                            guard.drain(..excess);
+                        }
                     }
                 }
             }
         }
     });
+}
+
+fn child_pids(parent: u32) -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut children = Vec::new();
+    unsafe {
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32ParentProcessID == parent {
+                    children.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    children
+}
+
+fn kill_tree_pid(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn find_marker(buffer: &[u8], marker: &[u8]) -> Option<(i32, usize, usize)> {
@@ -667,6 +1046,8 @@ fn execute_inner(name: &str, args: &Value, ctx: &mut ToolContext<'_>) -> Result<
         "glob" => tool_glob(args, ctx),
         "grep" => tool_grep(args, ctx),
         "shell" => tool_shell(args, ctx),
+        "shell_input" => tool_shell_input(args, ctx),
+        "shell_signal" => tool_shell_signal(args, ctx),
         "todo" => tool_todo(args, ctx),
         "skill" => tool_skill(args),
         "memory" => tool_memory(args, ctx),
@@ -1026,6 +1407,43 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         &cancel_fn,
         tick,
     )
+}
+
+fn tool_shell_input(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+    let enter = arg_bool(args, "enter", true);
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(2_000)
+        .clamp(100, 30_000);
+    let interactive = ctx.interactive;
+    let cancel_fn = cancel_check(ctx.cancel, interactive);
+    let mut idle = || {};
+    let tick: &mut dyn FnMut() = match ctx.tick.as_deref_mut() {
+        Some(tick) => tick,
+        None => &mut idle,
+    };
+    ctx.shell.input(
+        text,
+        enter,
+        Duration::from_millis(wait_ms),
+        &cancel_fn,
+        tick,
+    )
+}
+
+fn tool_shell_signal(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String> {
+    let signal = arg_str(args, "signal")?;
+    let interactive = ctx.interactive;
+    let cancel_fn = cancel_check(ctx.cancel, interactive);
+    let mut idle = || {};
+    let tick: &mut dyn FnMut() = match ctx.tick.as_deref_mut() {
+        Some(tick) => tick,
+        None => &mut idle,
+    };
+    ctx.shell
+        .signal(&signal, Duration::from_millis(500), &cancel_fn, tick)
 }
 
 pub fn tail_chars(text: &str, limit: usize) -> String {
@@ -1417,6 +1835,29 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "shell_input".to_owned(),
+            description: "Send input to an interactive command in the persistent shell and return its new output; empty text only polls output. Status is idle when the shell is back at the prompt, running while the command is still alive.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "enter": {"type": "boolean"},
+                    "wait_ms": {"type": "number"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "shell_signal".to_owned(),
+            description: "Signal the persistent shell: interrupt kills the child processes of the running command (the shell keeps its cwd and environment when the prompt returns within 500 ms, otherwise the shell tree is killed), kill terminates the shell and its children; a killed shell restarts on the next call.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "signal": {"type": "string", "enum": ["interrupt", "kill"]}
+                },
+                "required": ["signal"]
+            }),
+        },
+        ToolSpec {
             name: "todo".to_owned(),
             description: "Maintain the session todo list: `phases: [{name, items}]` or `items` replaces the list; `updates: [{text, status}]` changes item statuses in place (pending, in_progress, done).".to_owned(),
             parameters: json!({
@@ -1792,6 +2233,373 @@ mod tests {
         );
         assert_eq!(result.unwrap_err(), "cancelled");
         assert!(shell.inner.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_input_drives_an_interactive_command() {
+        let root = temp_root("shell-input");
+        let mut shell = PersistentShell::new(root.clone());
+        let prompt = shell
+            .input(
+                "set /p name=Name: ",
+                true,
+                Duration::from_millis(600),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(prompt.contains("status: running"), "{prompt}");
+        assert!(prompt.contains("Name: "), "{prompt}");
+        let done = shell
+            .input("bob", true, Duration::from_secs(5), &|| false, &mut || {})
+            .unwrap();
+        assert!(done.contains("status: idle"), "{done}");
+        let echoed = shell
+            .input(
+                "echo [%name%]",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(echoed.contains("status: idle"), "{echoed}");
+        assert!(echoed.contains("[bob]"), "{echoed}");
+        let regular = shell
+            .run(
+                "echo regular",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(regular.contains("regular"), "{regular}");
+        let again = shell
+            .input(
+                "set /p other=Other: ",
+                true,
+                Duration::from_millis(600),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(again.contains("status: running"), "{again}");
+        assert!(again.contains("Other: "), "{again}");
+        let answered = shell
+            .input("done", true, Duration::from_secs(5), &|| false, &mut || {})
+            .unwrap();
+        assert!(answered.contains("status: idle"), "{answered}");
+        let polled = shell
+            .input("", true, Duration::from_millis(200), &|| false, &mut || {})
+            .unwrap();
+        assert!(polled.starts_with("status: idle"), "{polled}");
+        let partial = shell
+            .input(
+                "echo par",
+                false,
+                Duration::from_millis(200),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(partial.contains("status: running"), "{partial}");
+        let completed = shell
+            .input(
+                "tial-line",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(completed.contains("status: idle"), "{completed}");
+        assert!(completed.contains("partial-line"), "{completed}");
+        let literal = shell
+            .input(
+                "echo __TK_PROMPT__",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(literal.contains("status: idle"), "{literal}");
+        assert!(literal.contains("__TK_PROMPT__"), "{literal}");
+        let exited = shell
+            .input("exit", true, Duration::from_secs(5), &|| false, &mut || {})
+            .unwrap();
+        assert!(exited.contains("status: exited"), "{exited}");
+        let restarted = shell
+            .run(
+                "echo restarted",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(restarted.contains("restarted"), "{restarted}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_signal_interrupts_and_kills_a_busy_shell() {
+        let root = temp_root("shell-signal");
+        let mut shell = PersistentShell::new(root.clone());
+        assert!(
+            shell
+                .signal(
+                    "interrupt",
+                    Duration::from_millis(200),
+                    &|| false,
+                    &mut || {}
+                )
+                .unwrap_err()
+                .contains("not running")
+        );
+        let started = shell
+            .input(
+                "ping -n 20 127.0.0.1 >nul",
+                true,
+                Duration::from_millis(300),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(started.contains("status: running"), "{started}");
+        let busy = shell
+            .run("echo x", Duration::from_secs(5), &|| false, &mut || {})
+            .unwrap_err();
+        assert!(busy.contains("busy"), "{busy}");
+        let polled = shell
+            .input("", true, Duration::from_millis(200), &|| false, &mut || {})
+            .unwrap();
+        assert!(polled.contains("status: running"), "{polled}");
+        let interrupted = shell
+            .signal(
+                "interrupt",
+                Duration::from_millis(500),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(interrupted.contains("at the prompt"), "{interrupted}");
+        let after = shell
+            .input(
+                "echo after-signal",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(after.contains("status: idle"), "{after}");
+        assert!(after.contains("after-signal"), "{after}");
+        assert_eq!(
+            shell
+                .signal(
+                    "interrupt",
+                    Duration::from_millis(200),
+                    &|| false,
+                    &mut || {}
+                )
+                .unwrap(),
+            "shell is idle"
+        );
+        let builtin = shell
+            .input(
+                "set /p waiting=Wait: ",
+                true,
+                Duration::from_millis(600),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(builtin.contains("status: running"), "{builtin}");
+        let fallback = shell
+            .signal(
+                "interrupt",
+                Duration::from_millis(200),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(fallback.contains("killed the shell"), "{fallback}");
+        let revived = shell
+            .input(
+                "echo revived",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(revived.contains("revived"), "{revived}");
+        let killed = shell
+            .signal("kill", Duration::from_millis(200), &|| false, &mut || {})
+            .unwrap();
+        assert!(killed.contains("killed the shell"), "{killed}");
+        assert!(
+            shell
+                .signal("bogus", Duration::from_millis(200), &|| false, &mut || {})
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_tokens_are_stripped_from_output() {
+        assert_eq!(
+            strip_prompt_tokens("hello\r\n\r\n__TK_P_1234_7__ "),
+            "hello\r\n\r\n"
+        );
+        assert_eq!(
+            strip_prompt_tokens("__TK_PROMPT__ stays"),
+            "__TK_PROMPT__ stays"
+        );
+        assert_eq!(strip_prompt_tokens("a __TK_P_x__ b"), "a __TK_P_x__ b");
+    }
+
+    #[test]
+    fn persistent_shell_reconciles_a_command_that_finished_between_calls() {
+        let root = temp_root("shell-stale");
+        let mut shell = PersistentShell::new(root.clone());
+        let started = shell
+            .input(
+                "ping -n 2 127.0.0.1 >nul",
+                true,
+                Duration::from_millis(100),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(started.contains("status: running"), "{started}");
+        thread::sleep(Duration::from_millis(1800));
+        let next = shell
+            .input(
+                "echo after-stale",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(next.contains("status: idle"), "{next}");
+        assert!(next.contains("after-stale"), "{next}");
+        let started = shell
+            .input(
+                "ping -n 2 127.0.0.1 >nul",
+                true,
+                Duration::from_millis(100),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(started.contains("status: running"), "{started}");
+        thread::sleep(Duration::from_millis(1800));
+        let interrupted = shell
+            .signal(
+                "interrupt",
+                Duration::from_millis(200),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(interrupted.contains("shell is idle"), "{interrupted}");
+        let after = shell
+            .input(
+                "echo still-works",
+                true,
+                Duration::from_secs(5),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(after.contains("status: idle"), "{after}");
+        assert!(after.contains("still-works"), "{after}");
+        let started = shell
+            .input(
+                "ping -n 2 127.0.0.1 >nul & echo late-output",
+                true,
+                Duration::from_millis(100),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(started.contains("status: running"), "{started}");
+        thread::sleep(Duration::from_millis(1800));
+        let via_run = shell
+            .run(
+                "echo via-run",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(via_run.contains("late-output"), "{via_run}");
+        assert!(via_run.contains("via-run"), "{via_run}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_shell_recovers_when_a_command_changes_the_prompt() {
+        let root = temp_root("shell-prompt-change");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let mut shell = PersistentShell::new(root.clone());
+        let cd = shell
+            .run("cd sub", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(cd.contains("exit: 0"), "{cd}");
+        let changed = shell
+            .run("prompt $G", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(changed.contains("exit: 0"), "{changed}");
+        let cwd = shell
+            .run("cd", Duration::from_secs(10), &|| false, &mut || {})
+            .unwrap();
+        assert!(cwd.contains("sub"), "{cwd}");
+        let after = shell
+            .run(
+                "echo after-prompt-change",
+                Duration::from_secs(10),
+                &|| false,
+                &mut || {},
+            )
+            .unwrap();
+        assert!(after.contains("after-prompt-change"), "{after}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_input_and_signal_tools_round_trip() {
+        let root = temp_root("shell-input-tool");
+        let config = Config::default();
+        let mut todos = Vec::new();
+        let mut background = BackgroundTasks::default();
+        let mut shell = PersistentShell::new(root.clone());
+        let mut ctx = context(&root, &config, &mut todos, &mut background, &mut shell);
+        let out = execute(
+            "shell_input",
+            &json!({"text": "set /p answer=Ask: ", "wait_ms": 600}),
+            &mut ctx,
+        );
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("status: running"), "{}", out.content);
+        let done = execute("shell_input", &json!({"text": "42"}), &mut ctx);
+        assert!(!done.is_error, "{}", done.content);
+        assert!(done.content.contains("status: idle"), "{}", done.content);
+        let echoed = execute("shell_input", &json!({"text": "echo %answer%"}), &mut ctx);
+        assert!(!echoed.is_error, "{}", echoed.content);
+        assert!(echoed.content.contains("42"), "{}", echoed.content);
+        let kill = execute("shell_signal", &json!({"signal": "kill"}), &mut ctx);
+        assert!(!kill.is_error, "{}", kill.content);
+        assert!(
+            kill.content.contains("killed the shell"),
+            "{}",
+            kill.content
+        );
+        let missing = execute("shell_signal", &json!({}), &mut ctx);
+        assert!(missing.is_error, "{}", missing.content);
         let _ = fs::remove_dir_all(&root);
     }
 
