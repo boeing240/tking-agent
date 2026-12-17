@@ -208,7 +208,7 @@ impl Config {
         }
         let text = fs::read_to_string(path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))
+        serde_json::from_str(strip_bom(&text)).map_err(|err| format!("{}: {err}", path.display()))
     }
 
     pub fn load_stamped(path: &Path) -> Result<(Config, Stamp), String> {
@@ -296,6 +296,10 @@ impl Config {
     }
 }
 
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("TKING_AGENT_HOME") {
         return PathBuf::from(dir);
@@ -317,7 +321,7 @@ pub fn save_default_selection(path: &Path, config: &Config) -> Result<(), String
     let text = if path.exists() {
         let current = fs::read_to_string(path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        let mut value = serde_json::from_str::<serde_json::Value>(&current)
+        let mut value = serde_json::from_str::<serde_json::Value>(strip_bom(&current))
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let object = value
             .as_object_mut()
@@ -553,6 +557,62 @@ mod tests {
                 .unwrap_err()
                 .contains("profile `broken` refers to unknown provider `missing`")
         );
+    }
+
+    #[test]
+    fn load_accepts_utf8_bom_from_powershell_writers() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-config-bom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"default_provider\": \"starimg\", \"providers\": [{\"name\": \"starimg\", \"kind\": \"openai\", \"base_url\": \"https://example.test/v1\", \"model\": \"m\", \"context_window\": 300000}]}",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.default_provider, "starimg");
+        assert_eq!(
+            config.provider("starimg").unwrap().context_window,
+            Some(300000)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_default_selection_accepts_utf8_bom() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-config-save-bom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"default_provider\": \"openai\", \"custom_key\": 1}",
+        )
+        .unwrap();
+        let config = Config {
+            default_provider: "starimg".to_owned(),
+            ..Config::default()
+        };
+        save_default_selection(&path, &config).unwrap();
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(!saved_text.starts_with('\u{feff}'));
+        let saved: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(saved["default_provider"], "starimg");
+        assert_eq!(saved["custom_key"], 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
