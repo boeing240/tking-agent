@@ -19,7 +19,9 @@ pub mod web;
 pub mod worktree;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -27,10 +29,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
-use crate::config::{Config, Policy};
+use crate::config::{Config, HookConfig, Policy};
 use crate::lsp::LspManager;
 use crate::mcp::McpManager;
 use crate::permission::PermissionEngine;
@@ -909,6 +911,7 @@ impl Agent {
         let mut outcomes: Vec<Option<(ToolOutcome, Duration)>> =
             (0..calls.len()).map(|_| None).collect();
         let mut parallel: Vec<PendingTask> = Vec::new();
+        let mut ran = vec![false; calls.len()];
         for (index, call) in calls.iter().enumerate() {
             if cancel::requested() {
                 break;
@@ -916,6 +919,11 @@ impl Agent {
             tui.set_phase("waiting for approval");
             match self.authorize(call, tui) {
                 Ok(()) => {
+                    if let Err(reason) = self.run_pre_tool_hooks(call, tui) {
+                        outcomes[index] = Some((ToolOutcome::err(reason), Duration::ZERO));
+                        continue;
+                    }
+                    ran[index] = true;
                     if call.name == "task" {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
@@ -1095,12 +1103,20 @@ impl Agent {
                 }
             }
         }
-        outcomes
+        let resolved: Vec<(ToolOutcome, Duration)> = outcomes
             .into_iter()
             .map(|outcome| {
                 outcome.unwrap_or_else(|| (ToolOutcome::err("cancelled"), Duration::ZERO))
             })
-            .collect()
+            .collect();
+        if !cancel::requested() {
+            for (index, (outcome, _)) in resolved.iter().enumerate() {
+                if ran[index] {
+                    self.run_post_tool_hooks(&calls[index], outcome, tui);
+                }
+            }
+        }
+        resolved
     }
 
     fn choose(
@@ -1268,6 +1284,90 @@ impl Agent {
             return ToolOutcome::ok(format!("{}\n\ndiagnostics:\n{report}", outcome.content));
         }
         outcome
+    }
+
+    fn run_pre_tool_hooks(&self, call: &ToolCall, tui: &mut Tui) -> Result<(), String> {
+        for hook in self
+            .config
+            .hooks
+            .pre_tool
+            .iter()
+            .filter(|hook| hook.matches(&call.name))
+        {
+            let run = run_hook(&self.root, hook, "pre_tool", call, None);
+            if let Some(error) = run.error {
+                tui.print_line(&format!(
+                    "⚠ pre_tool hook blocked {}: {}{}",
+                    call.name,
+                    hook_preview(&error),
+                    hook_detail(&run.output)
+                ));
+                return Err(if run.output.is_empty() {
+                    format!("blocked by pre_tool hook: {error}")
+                } else {
+                    format!("blocked by pre_tool hook: {error}: {}", run.output)
+                });
+            }
+            if run.exit_code != Some(0) {
+                let code = run.exit_code.unwrap_or(-1);
+                let reason = if run.output.is_empty() {
+                    format!("blocked by pre_tool hook (exit {code})")
+                } else {
+                    format!("blocked by pre_tool hook (exit {code}): {}", run.output)
+                };
+                tui.print_line(&format!(
+                    "⚠ pre_tool hook blocked {} (exit {code}){}",
+                    call.name,
+                    hook_detail(&run.output)
+                ));
+                return Err(reason);
+            }
+            if !run.output.is_empty() {
+                tui.print_line(&format!(
+                    "hook pre_tool {} · {}",
+                    call.name,
+                    hook_preview(&run.output)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_post_tool_hooks(&self, call: &ToolCall, outcome: &ToolOutcome, tui: &mut Tui) {
+        for hook in self
+            .config
+            .hooks
+            .post_tool
+            .iter()
+            .filter(|hook| hook.matches(&call.name))
+        {
+            let run = run_hook(&self.root, hook, "post_tool", call, Some(outcome));
+            if let Some(error) = run.error {
+                let detail = hook_detail(&run.output);
+                tui.print_line(&format!(
+                    "⚠ post_tool hook failed for {}: {}{detail}",
+                    call.name,
+                    hook_preview(&error)
+                ));
+                continue;
+            }
+            if run.exit_code != Some(0) {
+                let code = run.exit_code.unwrap_or(-1);
+                tui.print_line(&format!(
+                    "⚠ post_tool hook failed for {} (exit {code}){}",
+                    call.name,
+                    hook_detail(&run.output)
+                ));
+                continue;
+            }
+            if !run.output.is_empty() {
+                tui.print_line(&format!(
+                    "hook post_tool {} · {}",
+                    call.name,
+                    hook_preview(&run.output)
+                ));
+            }
+        }
     }
 
     fn ask_user(&mut self, args: &Value, tui: &mut Tui) -> ToolOutcome {
@@ -1863,6 +1963,175 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
         isolate,
         merge,
     })
+}
+
+const HOOK_OUTPUT_LIMIT: usize = 2_000;
+const HOOK_FEED_LINE_LIMIT: usize = 160;
+
+struct HookRun {
+    exit_code: Option<i32>,
+    output: String,
+    error: Option<String>,
+}
+
+fn hook_payload(event: &str, call: &ToolCall, outcome: Option<&ToolOutcome>) -> String {
+    let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let mut payload = json!({
+        "hook": event,
+        "tool": call.name,
+        "arguments": arguments,
+    });
+    if let Some(outcome) = outcome {
+        payload["result"] = json!({
+            "ok": !outcome.is_error,
+            "is_error": outcome.is_error,
+            "output": truncate_chars(&outcome.content, HOOK_OUTPUT_LIMIT),
+        });
+    }
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn run_hook(
+    root: &Path,
+    hook: &HookConfig,
+    event: &str,
+    call: &ToolCall,
+    outcome: Option<&ToolOutcome>,
+) -> HookRun {
+    use std::os::windows::process::CommandExt;
+    let payload = hook_payload(event, call, outcome);
+    let mut command = Command::new("cmd");
+    command
+        .arg("/S")
+        .arg("/C")
+        .raw_arg(format!("\"chcp 65001>nul & {}\"", hook.command))
+        .current_dir(root)
+        .creation_flags(0x0800_0000)
+        .env("TKING_AGENT_HOOK_EVENT", event)
+        .env("TKING_AGENT_TOOL", &call.name)
+        .env("TKING_AGENT_TOOL_ARGS", &call.arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(outcome) = outcome {
+        command.env(
+            "TKING_AGENT_TOOL_OK",
+            if outcome.is_error { "false" } else { "true" },
+        );
+        command.env(
+            "TKING_AGENT_TOOL_OUTPUT",
+            truncate_chars(&outcome.content.replace('\0', " "), HOOK_OUTPUT_LIMIT),
+        );
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return HookRun {
+                exit_code: None,
+                output: String::new(),
+                error: Some(format!("cannot start hook: {err}")),
+            };
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.flush();
+        });
+    }
+    let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+    if let Some(mut pipe) = child.stdout.take() {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = tx.send((0, bytes));
+        });
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = tx.send((1, bytes));
+        });
+    }
+    drop(tx);
+    let timeout_ms = hook.timeout_ms.max(1);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut wait_error = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(err) => {
+                wait_error = Some(format!("cannot wait for hook: {err}"));
+                break None;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if timed_out || wait_error.is_some() {
+        tools::kill_tree(&mut child);
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let drain_deadline = deadline.max(Instant::now() + Duration::from_millis(200));
+    let mut received = 0;
+    while received < 2 {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((0, bytes)) => {
+                stdout = bytes;
+                received += 1;
+            }
+            Ok((_, bytes)) => {
+                stderr = bytes;
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut output = tools::decode_output(&stdout);
+    let stderr = tools::decode_output(&stderr);
+    if !stderr.trim().is_empty() {
+        if !output.trim().is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&stderr);
+    }
+    let output = truncate_chars(output.trim(), HOOK_OUTPUT_LIMIT);
+    HookRun {
+        exit_code: status.and_then(|status| status.code()),
+        output,
+        error: wait_error.or_else(|| timed_out.then(|| format!("timed out after {timeout_ms} ms"))),
+    }
+}
+
+fn hook_preview(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    truncate_chars(line, HOOK_FEED_LINE_LIMIT)
+}
+
+fn hook_detail(output: &str) -> String {
+    if output.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", hook_preview(output))
+    }
 }
 
 fn render_outcome(tui: &mut Tui, name: &str, outcome: &ToolOutcome, elapsed: Duration) {
@@ -3952,6 +4221,152 @@ mod tests {
             &mut tui,
         );
         assert_eq!(cancelled[0].0.content, "cancelled subagent 1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_tool_hook_blocks_the_call_with_its_output_as_reason() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-hook-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent
+            .config
+            .permissions
+            .insert("shell".to_owned(), Policy::Allow);
+        agent.config.hooks.pre_tool.push(HookConfig {
+            matcher: "shell".to_owned(),
+            command: "echo blocked by policy & exit /b 3".to_owned(),
+            timeout_ms: 5_000,
+        });
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call("h1", "shell", json!({"command": "echo ran"}))],
+            &mut tui,
+        );
+        let outcome = &outcomes[0].0;
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome
+                .content
+                .contains("blocked by pre_tool hook (exit 3)"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("blocked by policy"),
+            "{}",
+            outcome.content
+        );
+        assert!(!outcome.content.contains("ran"), "{}", outcome.content);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_tool_hook_keeps_quoted_arguments_and_non_ascii_output() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-hook-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent
+            .config
+            .permissions
+            .insert("shell".to_owned(), Policy::Allow);
+        agent.config.hooks.pre_tool.push(HookConfig {
+            matcher: "shell".to_owned(),
+            command: "echo \"quoted ok\" & echo Привет & exit /b 1".to_owned(),
+            timeout_ms: 5_000,
+        });
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call("h4", "shell", json!({"command": "echo ran"}))],
+            &mut tui,
+        );
+        let content = &outcomes[0].0.content;
+        assert!(outcomes[0].0.is_error, "{content}");
+        assert!(content.contains("\"quoted ok\""), "{content}");
+        assert!(!content.contains("\\\"quoted ok\\\""), "{content}");
+        assert!(content.contains("Привет"), "{content}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_tool_hook_timeout_kills_the_process_tree() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-hook-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent
+            .config
+            .permissions
+            .insert("shell".to_owned(), Policy::Allow);
+        agent.config.hooks.pre_tool.push(HookConfig {
+            matcher: "shell".to_owned(),
+            command: "cmd /C \"ping -n 2 127.0.0.1 >nul & echo alive > marker.txt\"".to_owned(),
+            timeout_ms: 100,
+        });
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let started = Instant::now();
+        let outcomes = agent.run_calls(
+            &[task_call("h2", "shell", json!({"command": "echo ran"}))],
+            &mut tui,
+        );
+        let outcome = &outcomes[0].0;
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome
+                .content
+                .contains("blocked by pre_tool hook: timed out after 100 ms"),
+            "{}",
+            outcome.content
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !root.join("marker.txt").exists(),
+            "the grandchild kept running after the hook timeout"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_tool_hook_receives_the_tool_result() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-hook-post-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent
+            .config
+            .permissions
+            .insert("shell".to_owned(), Policy::Allow);
+        agent.config.hooks.post_tool.push(HookConfig {
+            matcher: "shell".to_owned(),
+            command: "findstr post_tool > hook.json".to_owned(),
+            timeout_ms: 5_000,
+        });
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let outcomes = agent.run_calls(
+            &[task_call(
+                "h3",
+                "shell",
+                json!({"command": "echo hello-from-tool"}),
+            )],
+            &mut tui,
+        );
+        assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        let payload = std::fs::read_to_string(root.join("hook.json")).unwrap();
+        assert!(payload.contains("\"hook\":\"post_tool\""), "{payload}");
+        assert!(payload.contains("\"tool\":\"shell\""), "{payload}");
+        assert!(payload.contains("\"ok\":true"), "{payload}");
+        assert!(payload.contains("hello-from-tool"), "{payload}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

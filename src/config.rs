@@ -63,6 +63,39 @@ pub struct LspServerConfig {
     pub languages: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HookConfig {
+    #[serde(default = "default_hook_matcher")]
+    pub matcher: String,
+    pub command: String,
+    #[serde(default = "default_hook_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl HookConfig {
+    /// Matches a tool name: `*` or an empty matcher matches every tool, a
+    /// trailing `*` matches a prefix (`mcp__*`), anything else is an exact
+    /// name.
+    pub fn matches(&self, tool: &str) -> bool {
+        let matcher = self.matcher.trim();
+        if matcher.is_empty() || matcher == "*" {
+            return true;
+        }
+        match matcher.strip_suffix('*') {
+            Some(prefix) => tool.starts_with(prefix),
+            None => matcher == tool,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub pre_tool: Vec<HookConfig>,
+    #[serde(default)]
+    pub post_tool: Vec<HookConfig>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CostEntry {
     pub input: f64,
@@ -95,10 +128,20 @@ pub struct Config {
     pub shell_timeout_ms: u64,
     #[serde(default)]
     pub allow_local: bool,
+    #[serde(default)]
+    pub hooks: HooksConfig,
 }
 
 fn default_shell_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_hook_matcher() -> String {
+    "*".to_owned()
+}
+
+fn default_hook_timeout_ms() -> u64 {
+    5_000
 }
 
 fn default_provider_name() -> String {
@@ -135,6 +178,7 @@ impl Default for Config {
             compact_at: None,
             shell_timeout_ms: default_shell_timeout_ms(),
             allow_local: false,
+            hooks: HooksConfig::default(),
         }
     }
 }
@@ -566,9 +610,65 @@ mod tests {
             args: vec!["server.js".to_owned()],
             env: HashMap::new(),
         });
+        config.hooks.pre_tool.push(HookConfig {
+            matcher: "shell".to_owned(),
+            command: "echo no".to_owned(),
+            timeout_ms: 1_000,
+        });
+        config.hooks.post_tool.push(HookConfig {
+            matcher: "*".to_owned(),
+            command: "echo done".to_owned(),
+            timeout_ms: 5_000,
+        });
         let text = serde_json::to_string(&config).unwrap();
         let parsed: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn hooks_are_optional_and_round_trip() {
+        let legacy: Config = serde_json::from_str(r#"{ "default_provider": "openai" }"#).unwrap();
+        assert!(legacy.hooks.pre_tool.is_empty());
+        assert!(legacy.hooks.post_tool.is_empty());
+
+        let parsed: Config = serde_json::from_str(
+            r#"{
+                "hooks": {
+                    "pre_tool": [
+                        { "matcher": "shell", "command": "echo pre", "timeout_ms": 1500 },
+                        { "command": "echo all" }
+                    ],
+                    "post_tool": [
+                        { "matcher": "mcp__*", "command": "echo post" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.hooks.pre_tool.len(), 2);
+        assert_eq!(parsed.hooks.pre_tool[0].matcher, "shell");
+        assert_eq!(parsed.hooks.pre_tool[0].timeout_ms, 1500);
+        assert_eq!(parsed.hooks.pre_tool[1].matcher, "*");
+        assert_eq!(parsed.hooks.pre_tool[1].timeout_ms, 5_000);
+        assert_eq!(parsed.hooks.post_tool[0].matcher, "mcp__*");
+        let text = serde_json::to_string(&parsed).unwrap();
+        let again: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(again, parsed);
+    }
+
+    #[test]
+    fn hook_matcher_supports_exact_wildcards_and_prefixes() {
+        let hook = |matcher: &str| HookConfig {
+            matcher: matcher.to_owned(),
+            command: "echo hi".to_owned(),
+            timeout_ms: 1_000,
+        };
+        assert!(hook("shell").matches("shell"));
+        assert!(!hook("shell").matches("read"));
+        assert!(hook("*").matches("read"));
+        assert!(hook("").matches("read"));
+        assert!(hook("mcp__*").matches("mcp__srv__tool"));
+        assert!(!hook("mcp__*").matches("read"));
     }
 
     #[test]

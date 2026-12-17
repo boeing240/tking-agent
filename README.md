@@ -53,6 +53,10 @@ agent --version
     "slow": { "provider": "anthropic", "model": "claude-opus-4", "context_window": 200000 }
   },
   "compact_profile": "smol",
+  "hooks": {
+    "pre_tool": [{ "matcher": "shell", "command": "powershell -File check.ps1", "timeout_ms": 5000 }],
+    "post_tool": [{ "matcher": "*", "command": "echo done" }]
+  },
   "permissions": { "shell": "ask", "write": "allow", "mcp__srv__tool": "deny" },
   "mcp_servers": [],
   "lsp_servers": [],
@@ -70,8 +74,9 @@ agent --version
 - `compact_at` — fraction of the window that triggers model compaction (default `0.75`). Older messages are summarized by the model into a `Summary of earlier conversation: ...` system entry; a failed summarization falls back to local truncation.
 - `shell_timeout_ms` — timeout for one persistent shell command (default `30000`).
 - `allow_local` — allow `webfetch` to reach localhost and private network addresses (default `false`).
+- `hooks` — `pre_tool` and `post_tool` shell commands (`cmd /S /C`, cwd = project root, default timeout `5000` ms). `matcher` is an exact tool name, `*` (or empty) for every tool, or a trailing `*` prefix (`mcp__*`). Each hook receives the call as JSON on stdin (`{ hook, tool, arguments }`, plus `result: { ok, is_error, output }` for `post_tool`) and as separate environment variables: `TKING_AGENT_HOOK_EVENT`, `TKING_AGENT_TOOL`, `TKING_AGENT_TOOL_ARGS` (raw arguments JSON); `post_tool` also gets `TKING_AGENT_TOOL_OK` and `TKING_AGENT_TOOL_OUTPUT`. A non-zero exit or a timeout in `pre_tool` blocks the call with the hook output as the reason; a failing `post_tool` only prints a warning.
 
-The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers, profiles and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
+The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers, profiles, hooks and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
 
 API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key. `TKING_AGENT_DEBUG=<path>` appends startup diagnostics to a file.
 

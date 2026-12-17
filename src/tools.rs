@@ -310,7 +310,7 @@ impl Drop for BackgroundTasks {
     }
 }
 
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     let pid = child.id().to_string();
     let _ = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid])
@@ -349,7 +349,7 @@ fn clean_output(bytes: &[u8]) -> String {
     decode_output(bytes).replace(SHELL_PROMPT, "")
 }
 
-fn decode_output(bytes: &[u8]) -> String {
+pub(crate) fn decode_output(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
