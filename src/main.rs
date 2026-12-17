@@ -7,19 +7,127 @@ use agent::tui::{InputAction, Tui};
 use agent::{Agent, Options, slash};
 use crossterm::event::{self, Event, KeyEventKind};
 
-const HELP: &str = "Usage: agent [options]\n\n\
-Options:\n  \
--c, --continue        resume the latest session for this project\n  \
-    --resume <id|query> resume a session by id or search query\n  \
-    --new             start a new session (default)\n  \
-    --list            list this project's sessions and exit\n  \
-    --plan            start in plan mode (read-only tools until accepted)\n  \
-    --config <path>   use a config file instead of %APPDATA%\\tking-agent\\config.json\n  \
-    --set-key <name>  read an API key from stdin and store it in Windows Credential Manager\n  \
-    --delete-key <name> remove a stored API key\n  \
-    --once <prompt>   run one turn without the interactive UI and exit\n  \
--h, --help            show this help\n  \
--V, --version         print the version\n";
+const HELP: &str = "\
+Usage: agent [options]
+
+Options:
+  -c, --continue          resume the latest session for this project
+      --resume <id|query> resume a session by id or search query
+      --new               start a new session (default)
+      --list              list this project's sessions and exit
+      --plan              start in plan mode (read-only tools until accepted)
+      --config <path>     use a config file instead of %APPDATA%\\tking-agent\\config.json
+      --set-key <name>    read an API key from stdin and store it in Windows Credential Manager
+      --delete-key <name> remove a stored API key
+      --once <prompt>     run one turn without the interactive UI and exit
+  -h, --help              show this help
+  -V, --version           print the version
+";
+
+#[derive(Debug)]
+struct ParsedArgs {
+    config_path: PathBuf,
+    continue_session: bool,
+    resume: Option<String>,
+    new_session: bool,
+    plan_mode: bool,
+    list_sessions: bool,
+    once: Option<String>,
+    set_key: Option<String>,
+    delete_key: Option<String>,
+    show_help: bool,
+    show_version: bool,
+}
+
+impl ParsedArgs {
+    fn options(&self) -> Options {
+        Options {
+            config_path: self.config_path.clone(),
+            continue_session: self.continue_session,
+            resume: self.resume.clone(),
+            plan_mode: self.plan_mode,
+        }
+    }
+}
+
+fn parse_args<I: Iterator<Item = String>>(
+    mut args: I,
+    config_path: PathBuf,
+) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs {
+        config_path,
+        continue_session: false,
+        resume: None,
+        new_session: false,
+        plan_mode: false,
+        list_sessions: false,
+        once: None,
+        set_key: None,
+        delete_key: None,
+        show_help: false,
+        show_version: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => parsed.show_help = true,
+            "-V" | "--version" => parsed.show_version = true,
+            "-c" | "--continue" => parsed.continue_session = true,
+            "--resume" => {
+                let query = args
+                    .next()
+                    .ok_or_else(|| "--resume needs a session id or query".to_owned())?;
+                if query.trim().is_empty() {
+                    return Err("--resume needs a non-empty session id or query".to_owned());
+                }
+                parsed.resume = Some(query);
+            }
+            "--new" => parsed.new_session = true,
+            "--list" => parsed.list_sessions = true,
+            "--plan" => parsed.plan_mode = true,
+            "--config" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--config needs a path".to_owned())?;
+                parsed.config_path = PathBuf::from(path);
+            }
+            "--set-key" => {
+                parsed.set_key = Some(
+                    args.next()
+                        .ok_or_else(|| "--set-key needs a provider name".to_owned())?,
+                );
+            }
+            "--delete-key" => {
+                parsed.delete_key = Some(
+                    args.next()
+                        .ok_or_else(|| "--delete-key needs a provider name".to_owned())?,
+                );
+            }
+            "--once" | "--prompt" => {
+                parsed.once = Some(
+                    args.next()
+                        .ok_or_else(|| "--once needs a prompt".to_owned())?,
+                );
+            }
+            other => return Err(format!("unknown argument `{other}`; try --help")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn validate_args(parsed: &ParsedArgs) -> Result<(), String> {
+    if parsed.new_session && (parsed.continue_session || parsed.resume.is_some()) {
+        return Err("--new cannot be combined with --continue or --resume".to_owned());
+    }
+    if parsed.resume.is_some() && parsed.continue_session {
+        return Err("--resume cannot be combined with --continue".to_owned());
+    }
+    if parsed.list_sessions
+        && (parsed.continue_session || parsed.resume.is_some() || parsed.new_session)
+    {
+        return Err("--list cannot be combined with --continue, --resume or --new".to_owned());
+    }
+    Ok(())
+}
 
 fn main() {
     let default_hook = std::panic::take_hook();
@@ -35,83 +143,24 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut options = Options {
-        config_path: config::config_path(),
-        continue_session: false,
-        resume: None,
-        new_session: false,
-        plan_mode: false,
-    };
-    let mut list_sessions = false;
-    let mut once: Option<String> = None;
-    let mut set_key: Option<String> = None;
-    let mut delete_key: Option<String> = None;
-    let mut show_help = false;
-    let mut show_version = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => show_help = true,
-            "-V" | "--version" => show_version = true,
-            "-c" | "--continue" => options.continue_session = true,
-            "--resume" => {
-                let query = args
-                    .next()
-                    .ok_or_else(|| "--resume needs a session id or query".to_owned())?;
-                options.resume = Some(query);
-            }
-            "--new" => options.new_session = true,
-            "--list" => list_sessions = true,
-            "--plan" => options.plan_mode = true,
-            "--config" => {
-                let path = args
-                    .next()
-                    .ok_or_else(|| "--config needs a path".to_owned())?;
-                options.config_path = PathBuf::from(path);
-            }
-            "--set-key" => {
-                set_key = Some(
-                    args.next()
-                        .ok_or_else(|| "--set-key needs a provider name".to_owned())?,
-                );
-            }
-            "--delete-key" => {
-                delete_key = Some(
-                    args.next()
-                        .ok_or_else(|| "--delete-key needs a provider name".to_owned())?,
-                );
-            }
-            "--once" | "--prompt" => {
-                once = Some(
-                    args.next()
-                        .ok_or_else(|| "--once needs a prompt".to_owned())?,
-                );
-            }
-            other => return Err(format!("unknown argument `{other}`; try --help")),
-        }
-    }
-    if show_help {
+    let parsed = parse_args(std::env::args().skip(1), config::config_path())?;
+    if parsed.show_help {
         print!("{HELP}");
         return Ok(());
     }
-    if show_version {
+    if parsed.show_version {
         println!("agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if options.new_session && (options.continue_session || options.resume.is_some()) {
-        return Err("--new cannot be combined with --continue or --resume".to_owned());
-    }
-    if options.resume.is_some() && options.continue_session {
-        return Err("--resume cannot be combined with --continue".to_owned());
-    }
-    if list_sessions {
-        let mut bridge = agent::bridge::Bridge::connect_from_env().ok().flatten();
+    validate_args(&parsed)?;
+    if parsed.list_sessions {
+        let mut bridge = agent::bridge::Bridge::connect_from_env()?;
         let root = agent::resolve_root(bridge.as_mut());
         let sessions = agent::display_sessions(&root);
         print!("{}", agent::session::format_table(&sessions));
         return Ok(());
     }
-    if let Some(provider) = set_key {
+    if let Some(provider) = &parsed.set_key {
         let mut line = String::new();
         std::io::stdin()
             .lock()
@@ -121,18 +170,19 @@ fn run() -> Result<(), String> {
         if secret.is_empty() {
             return Err("empty key; nothing stored".to_owned());
         }
-        config::set_key(&provider, &secret)?;
+        config::set_key(provider, &secret)?;
         println!("key saved for `{provider}` in Windows Credential Manager");
         return Ok(());
     }
-    if let Some(provider) = delete_key {
-        config::delete_key(&provider)?;
+    if let Some(provider) = &parsed.delete_key {
+        config::delete_key(provider)?;
         println!("key removed for `{provider}`");
         return Ok(());
     }
+    let options = parsed.options();
     let mut agent = Agent::new(&options)?;
     agent::debug_log("agent constructed");
-    if let Some(prompt) = once {
+    if let Some(prompt) = parsed.once {
         let mut tui = Tui::new();
         agent.attach_context();
         agent.update_status(&mut tui);
@@ -205,4 +255,67 @@ fn run() -> Result<(), String> {
     tui.leave();
     agent.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ParsedArgs, String> {
+        parse_args(
+            args.iter().map(|arg| (*arg).to_owned()),
+            PathBuf::from("config.json"),
+        )
+    }
+
+    #[test]
+    fn parses_session_and_mode_flags() {
+        let parsed = parse(&["--resume", "auth", "--plan", "--once", "hi"]).unwrap();
+        assert_eq!(parsed.resume.as_deref(), Some("auth"));
+        assert!(parsed.plan_mode);
+        assert_eq!(parsed.once.as_deref(), Some("hi"));
+        assert!(validate_args(&parsed).is_ok());
+
+        let parsed = parse(&["--new"]).unwrap();
+        assert!(parsed.new_session);
+        assert!(validate_args(&parsed).is_ok());
+
+        let parsed = parse(&["--list"]).unwrap();
+        assert!(parsed.list_sessions);
+        assert!(validate_args(&parsed).is_ok());
+
+        let parsed = parse(&["--config", "alt.json", "--delete-key", "openai"]).unwrap();
+        assert_eq!(parsed.config_path, PathBuf::from("alt.json"));
+        assert_eq!(parsed.delete_key.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn rejects_missing_values_unknown_flags_and_conflicts() {
+        assert!(parse(&["--resume"]).is_err());
+        assert!(
+            parse(&["--resume", "  "])
+                .unwrap_err()
+                .contains("non-empty")
+        );
+        assert!(parse(&["--config"]).is_err());
+        assert!(parse(&["--once"]).is_err());
+        assert!(parse(&["--set-key"]).is_err());
+        assert!(parse(&["--delete-key"]).is_err());
+        assert!(
+            parse(&["--bogus"])
+                .unwrap_err()
+                .contains("unknown argument")
+        );
+
+        let conflict = parse(&["--new", "--continue"]).unwrap();
+        assert!(validate_args(&conflict).unwrap_err().contains("--new"));
+        let conflict = parse(&["--resume", "1", "--continue"]).unwrap();
+        assert!(validate_args(&conflict).unwrap_err().contains("--resume"));
+        let conflict = parse(&["--list", "--resume", "1"]).unwrap();
+        assert!(validate_args(&conflict).unwrap_err().contains("--list"));
+        let conflict = parse(&["--list", "--new"]).unwrap();
+        assert!(validate_args(&conflict).is_err());
+        let conflict = parse(&["--list", "--continue"]).unwrap();
+        assert!(validate_args(&conflict).is_err());
+    }
 }

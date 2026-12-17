@@ -77,21 +77,27 @@ pub struct Options {
     pub config_path: PathBuf,
     pub continue_session: bool,
     pub resume: Option<String>,
-    pub new_session: bool,
     pub plan_mode: bool,
+}
+
+fn root_with_cwd(root: PathBuf, value: &Value) -> PathBuf {
+    if let Some(cwd) = value["cwd"].as_str()
+        && Path::new(cwd).is_dir()
+    {
+        return PathBuf::from(cwd);
+    }
+    root
 }
 
 /// The project root the agent works in: the linked tking pane's cwd when the
 /// bridge provides one, else the current directory.
 pub fn resolve_root(bridge: Option<&mut Bridge>) -> PathBuf {
-    let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if let Some(bridge) = bridge
         && let Some(pane) = bridge.shell_target()
         && let Ok(value) = bridge.context_pane_on(pane)
-        && let Some(cwd) = value["cwd"].as_str()
-        && Path::new(cwd).is_dir()
     {
-        root = PathBuf::from(cwd);
+        return root_with_cwd(root, &value);
     }
     root
 }
@@ -140,11 +146,7 @@ impl Agent {
             && let Some(pane) = bridge.shell_target()
             && let Ok(value) = bridge.context_pane_on(pane)
         {
-            if let Some(cwd) = value["cwd"].as_str()
-                && Path::new(cwd).is_dir()
-            {
-                root = PathBuf::from(cwd);
-            }
+            root = root_with_cwd(root, &value);
             selection = value["selection"]
                 .as_str()
                 .filter(|text| !text.is_empty())
@@ -155,7 +157,7 @@ impl Agent {
             let session = Session::resolve(&root, query)?;
             let messages = session.load()?;
             (session, messages)
-        } else if options.continue_session && !options.new_session {
+        } else if options.continue_session {
             match Session::latest(&root) {
                 Some(info) => {
                     let session = Session::open(&root, &info.id)?;

@@ -469,6 +469,15 @@ mod tests {
         dir
     }
 
+    fn set_updated_ms(path: &Path, ms: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap();
+    }
+
     #[test]
     fn messages_and_tool_calls_round_trip_through_jsonl() {
         let root = temp_root("roundtrip");
@@ -519,7 +528,6 @@ mod tests {
             .unwrap();
         let first_path = first.path();
         let first_before = fs::read(&first_path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
         let second = Session::new(&root).unwrap();
         second.append(&Message::user("unrelated topic")).unwrap();
         let second_before = fs::read(second.path()).unwrap();
@@ -700,9 +708,10 @@ mod tests {
         let root = temp_root("resolve");
         let first = Session::new(&root).unwrap();
         first.append(&Message::user("alpha needle")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        set_updated_ms(&first.path(), 1_000_000);
         let second = Session::new(&root).unwrap();
         second.append(&Message::user("beta needle")).unwrap();
+        set_updated_ms(&second.path(), 2_000_000);
 
         assert_eq!(
             Session::resolve(&root, first.id()).unwrap().id(),
@@ -710,8 +719,18 @@ mod tests {
         );
         assert_eq!(Session::resolve(&root, "needle").unwrap().id(), second.id());
         assert_eq!(Session::resolve(&root, "alpha").unwrap().id(), first.id());
-        assert!(Session::resolve(&root, "no such text").is_err());
-        assert!(Session::resolve(&root, "../outside").is_err());
+        assert!(
+            Session::resolve(&root, "no such text")
+                .err()
+                .unwrap()
+                .contains("no sessions match")
+        );
+        assert!(
+            Session::resolve(&root, "../outside")
+                .err()
+                .unwrap()
+                .contains("no sessions match")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -723,11 +742,16 @@ mod tests {
         Session::rename(&root, first.id(), "Auth cleanup").unwrap();
         Session::set_pinned(&root, first.id(), true).unwrap();
         let table = format_table(&Session::list(&root));
-        assert!(table.starts_with("PIN ID"), "{table}");
-        assert!(table.contains("★"), "{table}");
-        assert!(table.contains(first.id()), "{table}");
-        assert!(table.contains("Auth cleanup"), "{table}");
-        assert!(table.contains("1"), "{table}");
+        let header: Vec<&str> = table.lines().next().unwrap().split_whitespace().collect();
+        assert_eq!(header, vec!["PIN", "ID", "UPDATED", "MSGS", "TITLE"]);
+        let row = table
+            .lines()
+            .find(|line| line.contains(first.id()))
+            .unwrap();
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        assert_eq!(fields[0], "★", "{row}");
+        assert_eq!(fields[4], "1", "{row}");
+        assert!(row.contains("Auth cleanup"), "{row}");
         assert_eq!(format_table(&[]), "no sessions\n");
         let _ = fs::remove_dir_all(&root);
     }
