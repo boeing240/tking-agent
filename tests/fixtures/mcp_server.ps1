@@ -2,6 +2,8 @@ param()
 $ErrorActionPreference = 'SilentlyContinue'
 $stdin = [Console]::In
 $stdout = [Console]::Out
+$crashFile = $env:MCP_FIXTURE_CRASH_FILE
+$restarted = ($crashFile -and (Test-Path -LiteralPath $crashFile))
 while ($true) {
     $line = $stdin.ReadLine()
     if ($null -eq $line) { break }
@@ -9,20 +11,59 @@ while ($true) {
     try { $msg = $line | ConvertFrom-Json } catch { continue }
     if ($null -eq $msg.id) { continue }
     $result = $null
+    $errorObj = $null
     switch ($msg.method) {
         'initialize' {
-            $result = @{ protocolVersion = '2024-11-05'; capabilities = @{ tools = @{} }; serverInfo = @{ name = 'fixture'; version = '0.1.0' } }
+            $result = @{ protocolVersion = '2024-11-05'; capabilities = @{ tools = @{}; resources = @{} }; serverInfo = @{ name = 'fixture'; version = '0.1.0' } }
         }
         'tools/list' {
-            $result = @{ tools = @(@{ name = 'echo'; description = 'Echo text'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @('text') } }) }
+            $tools = @(@{ name = 'echo'; description = 'Echo text'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @('text') } })
+            if ($crashFile) {
+                $tools += @{ name = 'crash_once'; description = 'Exit once, then answer after a restart'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } } } }
+            }
+            if ($restarted) {
+                $tools += @{ name = 'echo_after_restart'; description = 'Listed only after a restart'; inputSchema = @{ type = 'object' } }
+            }
+            $result = @{ tools = $tools }
         }
         'tools/call' {
-            $text = $msg.params.arguments.text
-            $result = @{ content = @(@{ type = 'text'; text = "echo: $text" }) }
+            $name = $msg.params.name
+            if ($name -eq 'crash_once') {
+                if ($crashFile -and -not (Test-Path -LiteralPath $crashFile)) {
+                    Set-Content -LiteralPath $crashFile -Value 'crashed'
+                    exit 0
+                }
+                $result = @{ content = @(@{ type = 'text'; text = 'survived restart' }) }
+            } elseif ($name -eq 'echo_after_restart') {
+                $result = @{ content = @(@{ type = 'text'; text = 'restarted' }) }
+            } else {
+                $text = $msg.params.arguments.text
+                $result = @{ content = @(@{ type = 'text'; text = "echo: $text" }) }
+            }
+        }
+        'resources/list' {
+            $result = @{ resources = @(
+                @{ uri = 'fixture://note'; name = 'Fixture note'; description = 'A note from the fixture'; mimeType = 'text/plain' },
+                @{ uri = 'fixture://data'; name = 'Fixture data'; mimeType = 'application/octet-stream' }
+            ) }
+        }
+        'resources/read' {
+            $uri = $msg.params.uri
+            if ($uri -eq 'fixture://note') {
+                $result = @{ contents = @(@{ uri = $uri; mimeType = 'text/plain'; text = 'hello from fixture' }) }
+            } elseif ($uri -eq 'fixture://data') {
+                $result = @{ contents = @(@{ uri = $uri; mimeType = 'application/octet-stream'; blob = 'AQID' }) }
+            } else {
+                $errorObj = @{ code = -32002; message = "resource not found: $uri" }
+            }
         }
         default { $result = @{} }
     }
-    $reply = @{ jsonrpc = '2.0'; id = $msg.id; result = $result } | ConvertTo-Json -Depth 12 -Compress
+    if ($null -ne $errorObj) {
+        $reply = @{ jsonrpc = '2.0'; id = $msg.id; error = $errorObj } | ConvertTo-Json -Depth 12 -Compress
+    } else {
+        $reply = @{ jsonrpc = '2.0'; id = $msg.id; result = $result } | ConvertTo-Json -Depth 12 -Compress
+    }
     $stdout.WriteLine($reply)
     $stdout.Flush()
 }

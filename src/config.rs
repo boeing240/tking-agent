@@ -171,6 +171,11 @@ impl Config {
         {
             return *policy;
         }
+        if matches!(tool, "mcp_list_resources" | "mcp_read_resource")
+            && let Some(policy) = self.permissions.get("mcp")
+        {
+            return *policy;
+        }
         if let Some((prefix, _)) = tool.split_once("__")
             && let Some(policy) = self.permissions.get(prefix)
         {
@@ -178,7 +183,8 @@ impl Config {
         }
         match tool {
             "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
-            | "task_output" | "lsp_diagnostics" | "ask_user" => Policy::Allow,
+            | "task_output" | "lsp_diagnostics" | "ask_user" | "mcp_list_resources"
+            | "mcp_read_resource" => Policy::Allow,
             "write" | "edit" | "shell" | "task" | "task_send" | "task_cancel" | "bash_kill"
             | "mcp" | "lsp" | "webfetch" => Policy::Ask,
             _ => Policy::Ask,
@@ -324,6 +330,8 @@ mod tests {
         assert_eq!(config.policy("task_send"), Policy::Ask);
         assert_eq!(config.policy("task_cancel"), Policy::Ask);
         assert_eq!(config.policy("mcp__x__y"), Policy::Ask);
+        assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
+        assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
         assert_eq!(config.policy("webfetch"), Policy::Ask);
         assert!(!config.allow_local);
     }
@@ -336,7 +344,13 @@ mod tests {
         config.permissions.insert("web".to_owned(), Policy::Allow);
         assert_eq!(config.policy("shell"), Policy::Deny);
         assert_eq!(config.policy("mcp__srv__tool"), Policy::Allow);
+        assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
+        assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
         assert_eq!(config.policy("webfetch"), Policy::Allow);
+        config
+            .permissions
+            .insert("mcp_read_resource".to_owned(), Policy::Deny);
+        assert_eq!(config.policy("mcp_read_resource"), Policy::Deny);
         config
             .permissions
             .insert("webfetch".to_owned(), Policy::Deny);

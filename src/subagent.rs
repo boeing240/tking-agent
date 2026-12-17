@@ -58,7 +58,13 @@ fn system_prompt(root: &Path) -> String {
 fn agent_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "task" | "task_output" | "task_send" | "task_cancel" | "lsp_diagnostics"
+        "task"
+            | "task_output"
+            | "task_send"
+            | "task_cancel"
+            | "lsp_diagnostics"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
     )
 }
 
@@ -574,6 +580,16 @@ mod tests {
     use serde_json::json;
 
     use crate::provider::{StreamEvent, ToolSpec};
+
+    #[test]
+    fn subagent_specs_exclude_agent_only_and_resource_tools() {
+        let state = WorkerState::new(&std::env::temp_dir());
+        let names: Vec<&str> = state.specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert!(!names.contains(&"task"));
+        assert!(!names.contains(&"mcp_list_resources"));
+        assert!(!names.contains(&"mcp_read_resource"));
+        assert!(names.contains(&"read"));
+    }
 
     struct ScriptedProvider {
         turns: Mutex<Vec<Vec<StreamEvent>>>,

@@ -185,6 +185,16 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
         }
         "edit" | "write" | "read" | "lsp_diagnostics" => one_line(get("path"), 80),
         "webfetch" => one_line(get("url"), 80),
+        "mcp_list_resources" => one_line(get("server"), 80),
+        "mcp_read_resource" => {
+            let server = get("server");
+            let uri = get("uri");
+            if server.is_empty() {
+                one_line(uri, 80)
+            } else {
+                format!("{} · {}", one_line(server, 40), one_line(uri, 80))
+            }
+        }
         "glob" => one_line(get("pattern"), 80),
         "grep" => {
             let path = get("path");
@@ -406,6 +416,20 @@ mod tests {
         assert_eq!(
             tool_call_line("task_output", r#"{"task_id":3}"#),
             ("task_output".to_owned(), "#3".to_owned())
+        );
+        assert_eq!(
+            tool_call_line("mcp_list_resources", r#"{"server":"srv"}"#),
+            ("mcp_list_resources".to_owned(), "srv".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "mcp_read_resource",
+                r#"{"server":"srv","uri":"fixture://note"}"#
+            ),
+            (
+                "mcp_read_resource".to_owned(),
+                "srv · fixture://note".to_owned()
+            )
         );
         assert_eq!(
             tool_call_line("task_send", r#"{"task_id":3,"message":"continue"}"#),

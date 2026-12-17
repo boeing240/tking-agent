@@ -1577,6 +1577,27 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "mcp_list_resources".to_owned(),
+            description: "List the resources exposed by a configured MCP server.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"server": {"type": "string"}},
+                "required": ["server"]
+            }),
+        },
+        ToolSpec {
+            name: "mcp_read_resource".to_owned(),
+            description: "Read one resource (by URI) from a configured MCP server.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "uri": {"type": "string"}
+                },
+                "required": ["server", "uri"]
+            }),
+        },
+        ToolSpec {
             name: "webfetch".to_owned(),
             description: "Fetch an http or https URL and return its content; HTML is converted to markdown-lite (default) or plain text (`format`: markdown | text). Local addresses are refused unless allow_local is enabled in config.".to_owned(),
             parameters: json!({

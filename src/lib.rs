@@ -1184,6 +1184,27 @@ impl Agent {
                 Err(err) => ToolOutcome::err(err),
             };
         }
+        if call.name == "mcp_list_resources" {
+            let Some(server) = args["server"].as_str() else {
+                return ToolOutcome::err("missing `server` argument");
+            };
+            return match self.mcp.list_resources(server) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
+        if call.name == "mcp_read_resource" {
+            let Some(server) = args["server"].as_str() else {
+                return ToolOutcome::err("missing `server` argument");
+            };
+            let Some(uri) = args["uri"].as_str() else {
+                return ToolOutcome::err("missing `uri` argument");
+            };
+            return match self.mcp.read_resource(server, uri) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
         if call.name.starts_with("mcp__") {
             return match self.mcp.call(&call.name, &args) {
                 Ok(text) => ToolOutcome::ok(text),
@@ -1518,6 +1539,8 @@ pub fn is_read_only(name: &str) -> bool {
             | "bash_output"
             | "task_output"
             | "ask_user"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
             | "webfetch"
     )
 }
@@ -2043,6 +2066,102 @@ mod tests {
         }
     }
 
+    fn mcp_fixture_config() -> config::McpServerConfig {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mcp_server.ps1");
+        config::McpServerConfig {
+            name: "fixture".to_owned(),
+            command: "powershell.exe".to_owned(),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn hot_reload_refreshes_mcp_tools_and_resource_tools_are_dispatched() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-mcp-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        assert!(agent.mcp.list_tools().is_empty());
+        let mut reloaded = Config {
+            providers: agent.config.providers.clone(),
+            default_provider: "local".to_owned(),
+            ..Config::default()
+        };
+        reloaded.mcp_servers.push(mcp_fixture_config());
+        std::fs::write(
+            root.join("config.json"),
+            serde_json::to_string(&reloaded).unwrap(),
+        )
+        .unwrap();
+        let mut tui = Tui::new();
+        assert!(agent.reload_if_changed(&mut tui));
+        let names: Vec<String> = agent
+            .mcp
+            .list_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(
+            names.contains(&"mcp__fixture__echo".to_owned()),
+            "{names:?}"
+        );
+
+        let listed = agent.execute_call(
+            &ToolCall {
+                id: "1".to_owned(),
+                name: "mcp_list_resources".to_owned(),
+                arguments: r#"{"server":"fixture"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!listed.is_error, "{}", listed.content);
+        assert!(
+            listed.content.contains("fixture://note"),
+            "{}",
+            listed.content
+        );
+
+        let read = agent.execute_call(
+            &ToolCall {
+                id: "2".to_owned(),
+                name: "mcp_read_resource".to_owned(),
+                arguments: r#"{"server":"fixture","uri":"fixture://note"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!read.is_error, "{}", read.content);
+        assert_eq!(read.content, "hello from fixture");
+
+        let missing = agent.execute_call(
+            &ToolCall {
+                id: "3".to_owned(),
+                name: "mcp_read_resource".to_owned(),
+                arguments: r#"{"server":"fixture"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(missing.is_error);
+        assert!(
+            missing.content.contains("missing `uri` argument"),
+            "{}",
+            missing.content
+        );
+
+        agent.mcp.stop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn format_panes_lists_focused_and_other_panes() {
         let value = json!({
@@ -2298,6 +2417,8 @@ mod tests {
         assert!(is_read_only("glob"));
         assert!(is_read_only("ask_user"));
         assert!(is_read_only("webfetch"));
+        assert!(is_read_only("mcp_list_resources"));
+        assert!(is_read_only("mcp_read_resource"));
         assert!(!is_read_only("write"));
         assert!(!is_read_only("shell"));
         assert!(!is_read_only("mcp__x__y"));
