@@ -258,6 +258,9 @@ impl HttpProvider {
                 let Ok(value) = serde_json::from_str::<Value>(data) else {
                     return Ok(());
                 };
+                if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                    return Err(provider_error_message(error));
+                }
                 if let Some(delta) = value["choices"][0]["delta"].as_object() {
                     if let Some(text) = delta.get("content").and_then(Value::as_str)
                         && !text.is_empty()
@@ -410,6 +413,7 @@ impl HttpProvider {
                     return Ok(());
                 };
                 match value["type"].as_str().unwrap_or_default() {
+                    "error" => return Err(provider_error_message(&value["error"])),
                     "message_start" => {
                         input_tokens = value["message"]["usage"]["input_tokens"]
                             .as_u64()
@@ -595,6 +599,19 @@ impl SseError {
             retryable: false,
             retry_after_ms: None,
         }
+    }
+}
+
+fn provider_error_message(error: &Value) -> String {
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let code = error["code"].as_str().or_else(|| error["type"].as_str());
+    match code {
+        Some(code) if !message.contains(code) => format!("provider error ({code}): {message}"),
+        _ => format!("provider error: {message}"),
     }
 }
 
@@ -1282,5 +1299,59 @@ pub mod tests {
             .expect_err("stalled stream must fail");
         assert!(err.retryable, "{}", err.message);
         assert!(err.message.contains("stream stalled"), "{}", err.message);
+    }
+
+    #[test]
+    fn openai_stream_error_event_is_returned_as_an_error() {
+        let body = "data: {\"error\":{\"message\":\"This model's maximum context length is 8192 tokens\",\"code\":\"context_length_exceeded\"}}\n\ndata: [DONE]\n\n";
+        let server = serve_once(body);
+        let provider = openai_provider(server.port);
+        let err = provider
+            .stream(&simple_request(), &mut |_| {}, &not_cancelled())
+            .expect_err("stream error must fail");
+        assert!(err.contains("maximum context length"), "{err}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn anthropic_stream_error_event_is_returned_as_an_error() {
+        let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n";
+        let server = serve_once(body);
+        let provider = HttpProvider {
+            config: ProviderConfig {
+                name: "anthropic".to_owned(),
+                kind: ProviderKind::Anthropic,
+                base_url: format!("http://127.0.0.1:{}", server.port),
+                model: "claude-test".to_owned(),
+                context_window: None,
+            },
+            key: "secret".to_owned(),
+        };
+        let err = provider
+            .stream(&simple_request(), &mut |_| {}, &not_cancelled())
+            .expect_err("stream error must fail");
+        assert!(err.contains("prompt is too long"), "{err}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stream_error_code_survives_a_generic_message() {
+        let body = "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Request failed\"}}\n\ndata: [DONE]\n\n";
+        let server = serve_once(body);
+        let provider = openai_provider(server.port);
+        let err = provider
+            .stream(&simple_request(), &mut |_| {}, &not_cancelled())
+            .expect_err("stream error must fail");
+        assert!(err.contains("context_length_exceeded"), "{err}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn openai_stream_ignores_a_null_error_field() {
+        let body = "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+        let server = serve_once(body);
+        let provider = openai_provider(server.port);
+        let events = collect(&provider, &simple_request());
+        assert!(events.contains(&StreamEvent::Text("Hi".to_owned())));
     }
 }

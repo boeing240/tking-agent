@@ -749,6 +749,7 @@ impl Agent {
         self.session.append(&user_message)?;
         self.messages.push(user_message);
         self.maybe_compact(tui);
+        let mut overflow_retried = false;
         for _ in 0..MAX_TURN_STEPS {
             self.drain_background_events(tui)?;
             let mut specs = tools::specs();
@@ -772,7 +773,22 @@ impl Agent {
                 max_tokens: self.config.max_tokens,
             };
             tui.set_phase("thinking");
-            let (text, calls, cancelled) = self.stream_step(&request, tui)?;
+            let (text, calls, cancelled) = match self.stream_step(&request, tui) {
+                Ok(step) => step,
+                Err(err) if !overflow_retried && is_context_overflow(&err) => {
+                    overflow_retried = true;
+                    tui.print_line("[context limit reached, compacting]");
+                    match self.compact(tui, true) {
+                        Compaction::Compacted => continue,
+                        Compaction::Cancelled => {
+                            tui.print_line("[cancelled]");
+                            return Ok(());
+                        }
+                        Compaction::Skipped => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             if cancelled {
                 tui.print_line("[cancelled]");
                 if !text.is_empty() {
@@ -1559,7 +1575,52 @@ impl Agent {
         if total < threshold || self.messages.len() <= MIN_COMPACT_KEEP {
             return;
         }
-        let keep_budget = ((window as f64 * 0.25) as u64).max(1);
+        let _ = self.compact(tui, false);
+    }
+
+    /// Summarizes older messages and keeps the recent ones. With `force` the
+    /// size threshold is skipped and the history is always cut down: the last
+    /// user prompt is kept, and when the current turn (assistant/tool steps)
+    /// exceeds the keep budget the whole history is summarized down to that
+    /// prompt, so a provider context-overflow error makes progress.
+    fn compact(&mut self, tui: &mut Tui, force: bool) -> Compaction {
+        let keep_budget = ((self.context_window() as f64 * 0.25) as u64).max(1);
+        if force {
+            let Some(last_user) = self
+                .messages
+                .iter()
+                .rposition(|message| message.role == "user")
+            else {
+                return Compaction::Skipped;
+            };
+            let suffix_tokens: u64 = self.messages[last_user..]
+                .iter()
+                .map(estimate_message)
+                .sum();
+            let has_older_history = self.messages[..last_user]
+                .iter()
+                .any(|message| message.role != "system");
+            let (old, keep, summarized) =
+                if last_user > 0 && has_older_history && suffix_tokens <= keep_budget {
+                    (
+                        self.messages[..last_user].to_vec(),
+                        self.messages[last_user..].to_vec(),
+                        last_user,
+                    )
+                } else if self.messages.len() > 1 {
+                    // The current turn alone is too large: summarize the whole
+                    // history (including current assistant/tool steps) and keep
+                    // only the last user prompt so the retry has a small history.
+                    (
+                        self.messages.clone(),
+                        vec![self.messages[last_user].clone()],
+                        self.messages.len() - 1,
+                    )
+                } else {
+                    return Compaction::Skipped;
+                };
+            return self.apply_compaction(tui, old, keep, summarized);
+        }
         let mut kept = 0usize;
         let mut kept_tokens = 0u64;
         let mut cut = self.messages.len();
@@ -1582,29 +1643,44 @@ impl Agent {
                 back -= 1;
             }
             if back == 0 || self.messages[back].role != "user" {
-                return;
+                cut = 0;
+            } else {
+                cut = back;
             }
-            cut = back;
         }
-        if cut == 0 {
-            return;
+        if cut == 0 || cut >= self.messages.len() {
+            return Compaction::Skipped;
         }
         let old = self.messages[..cut].to_vec();
+        let keep = self.messages[cut..].to_vec();
+        self.apply_compaction(tui, old, keep, cut)
+    }
+
+    fn apply_compaction(
+        &mut self,
+        tui: &mut Tui,
+        old: Vec<Message>,
+        keep: Vec<Message>,
+        summarized: usize,
+    ) -> Compaction {
+        let previous = self.messages.clone();
         let summary = match self.summarize_with_model(&old, tui) {
             SummaryOutcome::Summary(text) => text,
             SummaryOutcome::Cancelled => {
                 tui.print_line("[compaction cancelled]");
-                return;
+                return Compaction::Cancelled;
             }
             SummaryOutcome::Failed => summarize_messages(&old),
         };
-        let keep = self.messages[cut..].to_vec();
         self.messages = vec![Message::system(summary)];
         self.messages.extend(keep);
         if let Err(err) = self.session.rewrite(&self.messages) {
+            self.messages = previous;
             tui.print_line(&format!("session save failed: {err}"));
+            return Compaction::Skipped;
         }
-        tui.print_line(&format!("[compacted {cut} earlier messages]"));
+        tui.print_line(&format!("[compacted {summarized} earlier messages]"));
+        Compaction::Compacted
     }
 
     fn summarize_with_model(&mut self, messages: &[Message], tui: &mut Tui) -> SummaryOutcome {
@@ -1895,6 +1971,25 @@ pub fn format_context(context: &Value, linked: Option<u64>) -> String {
     out
 }
 
+fn is_context_overflow(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "context length exceeded",
+        "context window exceeded",
+        "exceeds the context window",
+        "exceeds context window",
+        "exceed context limit",
+        "exceeds context limit",
+        "context limit exceeded",
+        "prompt is too long",
+        "input is too long",
+        "reduce the length of the messages",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
 fn summarize_messages(messages: &[Message]) -> String {
     let mut out = String::from("Summary of earlier conversation:\n");
     for message in messages {
@@ -1934,6 +2029,13 @@ enum SummaryOutcome {
     Summary(String),
     Cancelled,
     Failed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Compaction {
+    Compacted,
+    Skipped,
+    Cancelled,
 }
 
 pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
@@ -3478,6 +3580,306 @@ mod tests {
     }
 
     #[test]
+    fn is_context_overflow_recognizes_provider_messages() {
+        assert!(is_context_overflow(
+            "HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\"}}"
+        ));
+        assert!(is_context_overflow(
+            "provider error: prompt is too long: 210000 tokens > 200000 maximum"
+        ));
+        assert!(is_context_overflow(
+            "This model's maximum context length is 8192 tokens"
+        ));
+        assert!(!is_context_overflow("HTTP 500: upstream busy"));
+        assert!(!is_context_overflow(
+            "stream stalled: no data from the provider for 30s"
+        ));
+        assert!(!is_context_overflow(
+            "HTTP 429: too many tokens per minute, retry later"
+        ));
+        assert!(!is_context_overflow(
+            "failed to configure context window for the provider"
+        ));
+    }
+
+    #[test]
+    fn context_overflow_compacts_once_and_retries_the_turn() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-overflow-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.messages.push(Message::user("old question"));
+        agent.messages.push(Message::assistant("old answer"));
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![
+                Err(
+                    "HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 8192 tokens\"}}"
+                        .to_owned(),
+                ),
+                Ok(vec![
+                    StreamEvent::Text("short summary".to_owned()),
+                    StreamEvent::Done,
+                ]),
+                Ok(vec![
+                    StreamEvent::Text("final answer".to_owned()),
+                    StreamEvent::Done,
+                ]),
+            ]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        agent.run_turn("new question", &mut tui).unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "overflow, summarization, retry");
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "old question")
+        );
+        assert!(requests[1].tools.is_empty(), "summarization sends no tools");
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "old answer"),
+            "summarization sees the old history"
+        );
+        let retried: Vec<&str> = requests[2]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(
+            retried
+                .iter()
+                .any(|content| content.contains("short summary")),
+            "{retried:?}"
+        );
+        assert!(retried.contains(&"new question"), "{retried:?}");
+        assert!(!retried.contains(&"old question"), "{retried:?}");
+        assert_eq!(agent.messages.last().unwrap().content, "final answer");
+        let persisted = agent.session.load().unwrap();
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0].role, "system");
+        assert!(persisted[0].content.contains("short summary"));
+        assert_eq!(persisted[1].content, "new question");
+        assert_eq!(persisted[2].content, "final answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_context_overflow_is_returned_after_one_compaction() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-overflow-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.messages.push(Message::user("old question"));
+        agent.messages.push(Message::assistant("old answer"));
+        let overflow = || {
+            Err(
+                "HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length is 8192 tokens\"}}"
+                    .to_owned(),
+            )
+        };
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![
+                overflow(),
+                Ok(vec![
+                    StreamEvent::Text("short summary".to_owned()),
+                    StreamEvent::Done,
+                ]),
+                overflow(),
+            ]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        let err = agent
+            .run_turn("new question", &mut tui)
+            .expect_err("a second overflow must fail");
+        assert!(err.contains("context_length_exceeded"), "{err}");
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        assert_eq!(agent.messages.len(), 2);
+        assert_eq!(agent.messages[0].role, "system");
+        assert!(agent.messages[0].content.contains("short summary"));
+        assert_eq!(agent.messages[1].content, "new question");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_overflow_stream_error_is_not_compacted() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-overflow-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.messages.push(Message::user("old question"));
+        agent.messages.push(Message::assistant("old answer"));
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Err("HTTP 500: upstream busy".to_owned())]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        let err = agent
+            .run_turn("new question", &mut tui)
+            .expect_err("a server error must fail");
+        assert!(err.contains("upstream busy"), "{err}");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(
+            agent
+                .messages
+                .iter()
+                .any(|message| message.content == "old question")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_compaction_keeps_the_only_user_prompt_and_summarizes_tool_steps() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-overflow-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("short summary".to_owned()),
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".to_owned(),
+            name: "read".to_owned(),
+            arguments: "{\"path\":\"a.txt\"}".to_owned(),
+        });
+        agent.messages = vec![
+            Message::user("do it"),
+            assistant,
+            Message::tool("c1", "huge tool output"),
+        ];
+        let mut tui = Tui::new();
+        assert_eq!(agent.compact(&mut tui, true), Compaction::Compacted);
+        assert_eq!(agent.messages.len(), 2);
+        assert_eq!(agent.messages[0].role, "system");
+        assert!(agent.messages[0].content.contains("short summary"));
+        assert_eq!(agent.messages[1].content, "do it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_compaction_drops_an_oversized_current_turn_after_a_prior_summary() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-overflow-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("short summary".to_owned()),
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".to_owned(),
+            name: "read".to_owned(),
+            arguments: "{\"path\":\"a.txt\"}".to_owned(),
+        });
+        agent.messages = vec![
+            Message::system("Summary of earlier conversation: old"),
+            Message::user("old question"),
+            Message::assistant("old answer"),
+            Message::user("current question"),
+            assistant,
+            Message::tool("c1", "x".repeat(40_000)),
+        ];
+        let mut tui = Tui::new();
+        assert_eq!(agent.compact(&mut tui, true), Compaction::Compacted);
+        assert_eq!(agent.messages.len(), 2);
+        assert_eq!(agent.messages[0].role, "system");
+        assert!(agent.messages[0].content.contains("short summary"));
+        assert_eq!(agent.messages[1].content, "current question");
+        let persisted = agent.session.load().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[1].content, "current question");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_compaction_after_a_prior_summary_without_old_turns_shrinks_the_current_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-overflow-summary-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("short summary".to_owned()),
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".to_owned(),
+            name: "read".to_owned(),
+            arguments: "{\"path\":\"a.txt\"}".to_owned(),
+        });
+        agent.messages = vec![
+            Message::system("Summary of earlier conversation: old"),
+            Message::user("current question"),
+            assistant,
+            Message::tool("c1", "tool output"),
+        ];
+        let mut tui = Tui::new();
+        assert_eq!(agent.compact(&mut tui, true), Compaction::Compacted);
+        assert_eq!(agent.messages.len(), 2);
+        assert_eq!(agent.messages[0].role, "system");
+        assert!(agent.messages[0].content.contains("short summary"));
+        assert_eq!(agent.messages[1].content, "current question");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maybe_compact_skips_small_histories() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-compact-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        for i in 0..6 {
+            agent.messages.push(Message::user(format!("question {i}")));
+            agent
+                .messages
+                .push(Message::assistant(format!("answer {i}")));
+        }
+        let mut tui = Tui::new();
+        agent.maybe_compact(&mut tui);
+        assert_eq!(agent.messages.len(), 12);
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn reload_recreates_the_provider_when_the_active_profile_changes() {
         let root =
             std::env::temp_dir().join(format!("tking-agent-profile-reload-{}", std::process::id()));
@@ -3567,6 +3969,39 @@ mod tests {
                 return Err("no scripted turns left".to_owned());
             }
             for event in turns.remove(0) {
+                on_event(event);
+            }
+            Ok(())
+        }
+    }
+
+    struct ScriptedErrorProvider {
+        turns: Mutex<Vec<Result<Vec<StreamEvent>, String>>>,
+        requests: Mutex<Vec<Request>>,
+    }
+
+    impl Provider for ScriptedErrorProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted-model"
+        }
+
+        fn stream(
+            &self,
+            request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &cancel::CancelToken,
+        ) -> Result<(), String> {
+            self.requests.lock().unwrap().push(request.clone());
+            let mut turns = self.turns.lock().unwrap();
+            if turns.is_empty() {
+                return Err("no scripted turns left".to_owned());
+            }
+            let events = turns.remove(0)?;
+            for event in events {
                 on_event(event);
             }
             Ok(())
