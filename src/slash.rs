@@ -92,6 +92,9 @@ pub enum SlashCommand {
     Clear,
     Resume(Option<String>),
     Fork(Option<String>),
+    Rename(Option<String>),
+    Delete(Option<String>),
+    Pin(Option<String>),
     Attach,
     Open(Option<String>),
     Panes,
@@ -136,6 +139,24 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "fork",
         args: "[id]",
         description: "branch a session into a new one",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "rename",
+        args: "<title>",
+        description: "title the current session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "delete",
+        args: "<id> [--yes]",
+        description: "delete a session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "pin",
+        args: "[id]",
+        description: "pin or unpin a session",
         group: "Session",
     },
     CommandInfo {
@@ -217,6 +238,9 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "clear" => SlashCommand::Clear,
         "resume" => SlashCommand::Resume(argument),
         "fork" => SlashCommand::Fork(argument),
+        "rename" => SlashCommand::Rename(argument),
+        "delete" => SlashCommand::Delete(argument),
+        "pin" => SlashCommand::Pin(argument),
         "attach" => SlashCommand::Attach,
         "open" => SlashCommand::Open(argument),
         "panes" => SlashCommand::Panes,
@@ -291,6 +315,19 @@ mod tests {
         assert_eq!(
             parse("/fork 123"),
             Some(SlashCommand::Fork(Some("123".to_owned())))
+        );
+        assert_eq!(
+            parse("/rename auth cleanup"),
+            Some(SlashCommand::Rename(Some("auth cleanup".to_owned())))
+        );
+        assert_eq!(
+            parse("/delete 123 --yes"),
+            Some(SlashCommand::Delete(Some("123 --yes".to_owned())))
+        );
+        assert_eq!(parse("/pin"), Some(SlashCommand::Pin(None)));
+        assert_eq!(
+            parse("/pin 123"),
+            Some(SlashCommand::Pin(Some("123".to_owned())))
         );
         assert_eq!(
             parse("/remember hello world"),

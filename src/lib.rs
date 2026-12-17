@@ -37,7 +37,7 @@ use crate::lsp::LspManager;
 use crate::mcp::McpManager;
 use crate::permission::PermissionEngine;
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
-use crate::session::Session;
+use crate::session::{Session, SessionInfo};
 use crate::slash::SlashCommand;
 use crate::tools::{
     BackgroundTasks, PersistentShell, TodoItem, TodoStatus, ToolContext, ToolOutcome,
@@ -494,20 +494,87 @@ impl Agent {
     }
 
     pub fn refresh_sessions(&self, tui: &mut Tui) {
-        tui.sessions = Session::list(&self.root)
+        tui.sessions = display_sessions(&self.root)
             .into_iter()
             .take(20)
             .map(|info| {
+                let pin = if info.pinned { "★ " } else { "" };
                 let detail = format!(
-                    "{} · {} messages · {}",
+                    "{pin}{} · {} messages · {}",
                     session::format_time(info.updated),
                     info.messages,
-                    truncate_chars(info.preview.trim(), 48)
+                    truncate_chars(info.display_title(), 48)
                 );
                 (info.id, detail)
             })
             .collect();
         tui.custom_commands = slash::load_custom();
+    }
+
+    fn delete_session(&mut self, args: Option<&str>, tui: &mut Tui) {
+        let mut id: Option<&str> = None;
+        let mut yes = false;
+        for token in args.unwrap_or_default().split_whitespace() {
+            match token {
+                "--yes" | "-y" => yes = true,
+                _ if id.is_none() => id = Some(token),
+                _ => {
+                    tui.print_line("usage: /delete <id> [--yes]");
+                    return;
+                }
+            }
+        }
+        let Some(id) = id else {
+            tui.print_line("usage: /delete <id> [--yes]");
+            return;
+        };
+        if !Session::exists(&self.root, id) {
+            tui.print_line(&format!("error: no session `{id}`"));
+            return;
+        }
+        if !yes {
+            if !tui.is_interactive() {
+                tui.print_line("delete needs confirmation: /delete <id> --yes");
+                return;
+            }
+            let label = display_sessions(&self.root)
+                .into_iter()
+                .find(|info| info.id == id)
+                .map(|info| {
+                    format!(
+                        "{id} · {} · {} messages · {}",
+                        session::format_time(info.updated),
+                        info.messages,
+                        truncate_chars(info.display_title(), 48)
+                    )
+                })
+                .unwrap_or_else(|| id.to_owned());
+            let options = ["Delete".to_owned(), "Cancel".to_owned()];
+            let message = format!("Delete session {label}? This cannot be undone.");
+            if self.choose(tui, "Delete session", &message, &options) != Some(0) {
+                tui.print_line("delete cancelled");
+                return;
+            }
+        }
+        let was_current = self.session.id() == id;
+        match Session::delete(&self.root, id) {
+            Ok(()) => {
+                if was_current {
+                    match self.new_session() {
+                        Ok(()) => tui.print_line(&format!(
+                            "deleted session {id} (new session {})",
+                            self.session.id()
+                        )),
+                        Err(err) => tui.print_line(&format!(
+                            "deleted session {id}, but could not start a new one: {err}"
+                        )),
+                    }
+                } else {
+                    tui.print_line(&format!("deleted session {id}"));
+                }
+            }
+            Err(err) => tui.print_line(&format!("error: {err}")),
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -543,22 +610,13 @@ impl Agent {
                 Err(err) => tui.print_line(&format!("error: {err}")),
             },
             SlashCommand::Resume(None) => {
-                let list = Session::list(&self.root);
+                let list = display_sessions(&self.root);
                 if list.is_empty() {
                     tui.print_line("no sessions");
                 } else {
                     let shown: Vec<_> = list.iter().take(20).collect();
-                    let options: Vec<String> = shown
-                        .iter()
-                        .map(|info| {
-                            format!(
-                                "{} · {} messages · {}",
-                                session::format_time(info.updated),
-                                info.messages,
-                                truncate_chars(info.preview.trim(), 40)
-                            )
-                        })
-                        .collect();
+                    let options: Vec<String> =
+                        shown.iter().map(|info| session_option(info, 40)).collect();
                     match self.choose(tui, "Resume session", "Choose a session to load", &options) {
                         Some(index) => {
                             let id = shown[index].id.clone();
@@ -624,6 +682,43 @@ impl Agent {
                 )),
                 Err(err) => tui.print_line(&format!("error: {err}")),
             },
+            SlashCommand::Rename(title) => {
+                match title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                {
+                    Some(title) => match Session::rename(&self.root, self.session.id(), title) {
+                        Ok(()) => tui.print_line(&format!(
+                            "renamed session {} to \"{title}\"",
+                            self.session.id()
+                        )),
+                        Err(err) => tui.print_line(&format!("error: {err}")),
+                    },
+                    None => tui.print_line("usage: /rename <title>"),
+                }
+            }
+            SlashCommand::Delete(args) => self.delete_session(args.as_deref(), tui),
+            SlashCommand::Pin(id) => {
+                let target = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| self.session.id())
+                    .to_owned();
+                if target != self.session.id() && !Session::exists(&self.root, &target) {
+                    tui.print_line(&format!("error: no session `{target}`"));
+                } else {
+                    let pinned = !Session::meta(&self.root, &target).pinned;
+                    match Session::set_pinned(&self.root, &target, pinned) {
+                        Ok(()) => tui.print_line(&format!(
+                            "{} session {target}",
+                            if pinned { "pinned" } else { "unpinned" }
+                        )),
+                        Err(err) => tui.print_line(&format!("error: {err}")),
+                    }
+                }
+            }
             SlashCommand::Attach => {
                 self.attach_context();
                 tui.print_line(&format_context(
@@ -2356,6 +2451,24 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
+/// Sessions in display order: pinned first, then most recently updated.
+fn display_sessions(root: &Path) -> Vec<SessionInfo> {
+    let mut list = Session::list(root);
+    list.sort_by_key(|info| std::cmp::Reverse(info.pinned));
+    list
+}
+
+fn session_option(info: &SessionInfo, title_chars: usize) -> String {
+    let pin = if info.pinned { "★ " } else { "" };
+    format!(
+        "{pin}{} · {} · {} messages · {}",
+        info.id,
+        session::format_time(info.updated),
+        info.messages,
+        truncate_chars(info.display_title(), title_chars)
+    )
+}
+
 pub fn welcome(agent: &Agent) -> String {
     let pane = match &agent.bridge {
         Some(bridge) => format!(
@@ -2478,6 +2591,104 @@ mod tests {
         assert!(agent.handle_slash("/resume no-such-query", &mut tui));
         assert_eq!(agent.session.id(), second.id());
         assert_eq!(agent.messages, vec![Message::user("beta session")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_pin_and_delete_slash_commands_manage_session_metadata() {
+        let root = std::env::temp_dir().join(format!("tking-agent-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("alpha session")).unwrap();
+        let first_before = std::fs::read(first.path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = Session::new(&root).unwrap();
+        second.append(&Message::user("beta session")).unwrap();
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.default_provider = "local".to_owned();
+        let config_path = root.join("config.json");
+        let provider = provider::create(&config, "local").unwrap();
+        let session = Session::open(&root, first.id()).unwrap();
+        let messages = session.load().unwrap();
+        let mut agent = Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "local".to_owned(),
+            provider,
+            root: root.clone(),
+            session,
+            messages,
+            bridge: None,
+            permissions: PermissionEngine::new(config),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.clone()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        };
+        let mut tui = Tui::new();
+
+        assert!(agent.handle_slash("/rename Auth cleanup", &mut tui));
+        assert_eq!(
+            Session::meta(&root, first.id()).title.as_deref(),
+            Some("Auth cleanup")
+        );
+        assert_eq!(std::fs::read(first.path()).unwrap(), first_before);
+        assert!(
+            tui.sessions
+                .iter()
+                .any(|(id, detail)| id == first.id() && detail.contains("Auth cleanup"))
+        );
+
+        assert!(agent.handle_slash("/rename", &mut tui));
+        assert_eq!(
+            Session::meta(&root, first.id()).title.as_deref(),
+            Some("Auth cleanup")
+        );
+
+        assert!(agent.handle_slash("/pin", &mut tui));
+        assert!(Session::meta(&root, first.id()).pinned);
+        assert_eq!(tui.sessions[0].0, first.id());
+        assert!(tui.sessions[0].1.starts_with("★ "));
+        assert!(agent.handle_slash("/pin", &mut tui));
+        assert!(!Session::meta(&root, first.id()).pinned);
+        assert!(agent.handle_slash(&format!("/pin {}", second.id()), &mut tui));
+        assert!(Session::meta(&root, second.id()).pinned);
+        assert_eq!(tui.sessions[0].0, second.id());
+        assert!(agent.handle_slash("/pin missing", &mut tui));
+        assert!(
+            !config::sessions_dir(&root)
+                .join("missing.meta.json")
+                .exists()
+        );
+
+        assert!(agent.handle_slash(&format!("/delete {}", second.id()), &mut tui));
+        assert!(Session::exists(&root, second.id()));
+        assert!(agent.handle_slash(&format!("/delete {} --yes", second.id()), &mut tui));
+        assert!(!Session::exists(&root, second.id()));
+        assert_eq!(agent.session.id(), first.id());
+        assert!(agent.handle_slash("/delete missing --yes", &mut tui));
+        assert_eq!(agent.session.id(), first.id());
+
+        assert!(agent.handle_slash(&format!("/delete {} --yes", first.id()), &mut tui));
+        assert!(!Session::exists(&root, first.id()));
+        assert_ne!(agent.session.id(), first.id());
+        assert!(agent.messages.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
