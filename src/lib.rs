@@ -1184,6 +1184,37 @@ impl Agent {
                 Err(err) => ToolOutcome::err(err),
             };
         }
+        if matches!(
+            call.name.as_str(),
+            "lsp_definition" | "lsp_references" | "lsp_hover"
+        ) {
+            let Some(path) = args["path"].as_str() else {
+                return ToolOutcome::err("missing `path` argument");
+            };
+            let Some(line) = args["line"].as_u64() else {
+                return ToolOutcome::err("missing `line` argument");
+            };
+            let Some(character) = args["character"].as_u64() else {
+                return ToolOutcome::err("missing `character` argument");
+            };
+            let (line, character) = match lsp::lsp_position(line, character) {
+                Ok(position) => position,
+                Err(err) => return ToolOutcome::err(err),
+            };
+            let full = match tools::resolve(&self.root, path) {
+                Ok(full) => full,
+                Err(err) => return ToolOutcome::err(err),
+            };
+            let result = match call.name.as_str() {
+                "lsp_definition" => self.lsp.definition(&self.root, &full, line, character),
+                "lsp_references" => self.lsp.references(&self.root, &full, line, character),
+                _ => self.lsp.hover(&self.root, &full, line, character),
+            };
+            return match result {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
         if call.name == "mcp_list_resources" {
             let Some(server) = args["server"].as_str() else {
                 return ToolOutcome::err("missing `server` argument");
@@ -1536,6 +1567,9 @@ pub fn is_read_only(name: &str) -> bool {
             | "memory"
             | "todo"
             | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
             | "bash_output"
             | "task_output"
             | "ask_user"
@@ -2085,6 +2119,25 @@ mod tests {
         }
     }
 
+    fn lsp_fixture_config() -> config::LspServerConfig {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("lsp_server.ps1");
+        config::LspServerConfig {
+            name: "fixture".to_owned(),
+            command: "powershell.exe".to_owned(),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+            languages: vec!["rust".to_owned()],
+        }
+    }
+
     #[test]
     fn hot_reload_refreshes_mcp_tools_and_resource_tools_are_dispatched() {
         let root =
@@ -2159,6 +2212,84 @@ mod tests {
         );
 
         agent.mcp.stop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lsp_symbol_tools_are_dispatched_and_validate_positions() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-lsp-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\nfn other() {}\n").unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.lsp_servers.push(lsp_fixture_config());
+        agent.lsp = LspManager::new(agent.config.lsp_servers.clone());
+        let mut tui = Tui::new();
+
+        let definition = agent.execute_call(
+            &ToolCall {
+                id: "1".to_owned(),
+                name: "lsp_definition".to_owned(),
+                arguments: r#"{"path":"main.rs","line":1,"character":5}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!definition.is_error, "{}", definition.content);
+        assert_eq!(definition.content, "main.rs:1:5: fn main() {}");
+
+        let references = agent.execute_call(
+            &ToolCall {
+                id: "2".to_owned(),
+                name: "lsp_references".to_owned(),
+                arguments: r#"{"path":"main.rs","line":1,"character":5}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!references.is_error, "{}", references.content);
+        assert_eq!(
+            references.content,
+            "main.rs:1:1: fn main() {}\nmain.rs:2:1: fn other() {}"
+        );
+
+        let hover = agent.execute_call(
+            &ToolCall {
+                id: "3".to_owned(),
+                name: "lsp_hover".to_owned(),
+                arguments: r#"{"path":"main.rs","line":1,"character":5}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!hover.is_error, "{}", hover.content);
+        assert_eq!(hover.content, "fn main() -> ()");
+
+        let missing = agent.execute_call(
+            &ToolCall {
+                id: "4".to_owned(),
+                name: "lsp_definition".to_owned(),
+                arguments: r#"{"path":"main.rs","character":5}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(missing.is_error);
+        assert!(
+            missing.content.contains("missing `line` argument"),
+            "{}",
+            missing.content
+        );
+
+        let zero = agent.execute_call(
+            &ToolCall {
+                id: "5".to_owned(),
+                name: "lsp_hover".to_owned(),
+                arguments: r#"{"path":"main.rs","line":0,"character":5}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(zero.is_error);
+        assert!(zero.content.contains("1-based"), "{}", zero.content);
+
+        agent.lsp.stop_all();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2419,6 +2550,10 @@ mod tests {
         assert!(is_read_only("webfetch"));
         assert!(is_read_only("mcp_list_resources"));
         assert!(is_read_only("mcp_read_resource"));
+        assert!(is_read_only("lsp_diagnostics"));
+        assert!(is_read_only("lsp_definition"));
+        assert!(is_read_only("lsp_references"));
+        assert!(is_read_only("lsp_hover"));
         assert!(!is_read_only("write"));
         assert!(!is_read_only("shell"));
         assert!(!is_read_only("mcp__x__y"));

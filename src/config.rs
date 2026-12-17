@@ -176,6 +176,13 @@ impl Config {
         {
             return *policy;
         }
+        if matches!(
+            tool,
+            "lsp_diagnostics" | "lsp_definition" | "lsp_references" | "lsp_hover"
+        ) && let Some(policy) = self.permissions.get("lsp")
+        {
+            return *policy;
+        }
         if let Some((prefix, _)) = tool.split_once("__")
             && let Some(policy) = self.permissions.get(prefix)
         {
@@ -183,8 +190,10 @@ impl Config {
         }
         match tool {
             "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
-            | "task_output" | "lsp_diagnostics" | "ask_user" | "mcp_list_resources"
-            | "mcp_read_resource" => Policy::Allow,
+            | "task_output" | "lsp_diagnostics" | "lsp_definition" | "lsp_references"
+            | "lsp_hover" | "ask_user" | "mcp_list_resources" | "mcp_read_resource" => {
+                Policy::Allow
+            }
             "write" | "edit" | "shell" | "task" | "task_send" | "task_cancel" | "bash_kill"
             | "mcp" | "lsp" | "webfetch" => Policy::Ask,
             _ => Policy::Ask,
@@ -332,6 +341,10 @@ mod tests {
         assert_eq!(config.policy("mcp__x__y"), Policy::Ask);
         assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
         assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
+        assert_eq!(config.policy("lsp_diagnostics"), Policy::Allow);
+        assert_eq!(config.policy("lsp_definition"), Policy::Allow);
+        assert_eq!(config.policy("lsp_references"), Policy::Allow);
+        assert_eq!(config.policy("lsp_hover"), Policy::Allow);
         assert_eq!(config.policy("webfetch"), Policy::Ask);
         assert!(!config.allow_local);
     }
@@ -347,6 +360,15 @@ mod tests {
         assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
         assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
         assert_eq!(config.policy("webfetch"), Policy::Allow);
+        config.permissions.insert("lsp".to_owned(), Policy::Deny);
+        assert_eq!(config.policy("lsp_diagnostics"), Policy::Deny);
+        assert_eq!(config.policy("lsp_definition"), Policy::Deny);
+        assert_eq!(config.policy("lsp_hover"), Policy::Deny);
+        config
+            .permissions
+            .insert("lsp_definition".to_owned(), Policy::Allow);
+        assert_eq!(config.policy("lsp_definition"), Policy::Allow);
+        assert_eq!(config.policy("lsp_references"), Policy::Deny);
         config
             .permissions
             .insert("mcp_read_resource".to_owned(), Policy::Deny);

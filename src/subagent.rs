@@ -63,6 +63,9 @@ fn agent_only_tool(name: &str) -> bool {
             | "task_send"
             | "task_cancel"
             | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
             | "mcp_list_resources"
             | "mcp_read_resource"
     )
@@ -586,6 +589,10 @@ mod tests {
         let state = WorkerState::new(&std::env::temp_dir());
         let names: Vec<&str> = state.specs.iter().map(|spec| spec.name.as_str()).collect();
         assert!(!names.contains(&"task"));
+        assert!(!names.contains(&"lsp_diagnostics"));
+        assert!(!names.contains(&"lsp_definition"));
+        assert!(!names.contains(&"lsp_references"));
+        assert!(!names.contains(&"lsp_hover"));
         assert!(!names.contains(&"mcp_list_resources"));
         assert!(!names.contains(&"mcp_read_resource"));
         assert!(names.contains(&"read"));

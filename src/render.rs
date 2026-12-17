@@ -184,6 +184,11 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
             format!("{prefix}{}", one_line(get("command"), 80))
         }
         "edit" | "write" | "read" | "lsp_diagnostics" => one_line(get("path"), 80),
+        "lsp_definition" | "lsp_references" | "lsp_hover" => {
+            let line = value.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let character = value.get("character").and_then(Value::as_u64).unwrap_or(0);
+            format!("{}:{line}:{character}", one_line(get("path"), 60))
+        }
         "webfetch" => one_line(get("url"), 80),
         "mcp_list_resources" => one_line(get("server"), 80),
         "mcp_read_resource" => {
@@ -416,6 +421,13 @@ mod tests {
         assert_eq!(
             tool_call_line("task_output", r#"{"task_id":3}"#),
             ("task_output".to_owned(), "#3".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "lsp_definition",
+                r#"{"path":"src/lib.rs","line":12,"character":5}"#
+            ),
+            ("lsp_definition".to_owned(), "src/lib.rs:12:5".to_owned())
         );
         assert_eq!(
             tool_call_line("mcp_list_resources", r#"{"server":"srv"}"#),

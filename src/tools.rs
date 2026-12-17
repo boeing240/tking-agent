@@ -1577,6 +1577,45 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "lsp_definition".to_owned(),
+            description: "Find the definition of the symbol at a 1-based line and character in a project file.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "number"},
+                    "character": {"type": "number"}
+                },
+                "required": ["path", "line", "character"]
+            }),
+        },
+        ToolSpec {
+            name: "lsp_references".to_owned(),
+            description: "Find all references to the symbol at a 1-based line and character in a project file.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "number"},
+                    "character": {"type": "number"}
+                },
+                "required": ["path", "line", "character"]
+            }),
+        },
+        ToolSpec {
+            name: "lsp_hover".to_owned(),
+            description: "Get hover information (type, docs) for the symbol at a 1-based line and character in a project file.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "number"},
+                    "character": {"type": "number"}
+                },
+                "required": ["path", "line", "character"]
+            }),
+        },
+        ToolSpec {
             name: "mcp_list_resources".to_owned(),
             description: "List the resources exposed by a configured MCP server.".to_owned(),
             parameters: json!({

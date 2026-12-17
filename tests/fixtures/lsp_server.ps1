@@ -61,6 +61,33 @@ while ($true) {
         Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = $null }
         continue
     }
+    if ($method -eq 'textDocument/definition') {
+        $uri = $msg.params.textDocument.uri
+        if ([int]$msg.params.position.line -eq 9) {
+            Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = $null }
+            continue
+        }
+        Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = @(@{
+            uri = $uri
+            range = @{ start = @{ line = 0; character = 4 }; end = @{ line = 0; character = 8 } }
+        }) }
+        continue
+    }
+    if ($method -eq 'textDocument/references') {
+        $uri = $msg.params.textDocument.uri
+        Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = @(
+            @{ uri = $uri; range = @{ start = @{ line = 0; character = 0 }; end = @{ line = 0; character = 2 } } },
+            @{ uri = $uri; range = @{ start = @{ line = 1; character = 0 }; end = @{ line = 1; character = 2 } } }
+        ) }
+        continue
+    }
+    if ($method -eq 'textDocument/hover') {
+        Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = @{
+            contents = @{ kind = 'markdown'; value = 'fn main() -> ()' }
+            range = @{ start = @{ line = 0; character = 0 }; end = @{ line = 0; character = 2 } }
+        } }
+        continue
+    }
     if ($method -eq 'textDocument/didOpen' -or $method -eq 'textDocument/didChange') {
         $uri = $msg.params.textDocument.uri
         Write-Message @{
