@@ -108,6 +108,8 @@ fn run() -> Result<(), String> {
     if let Some(prompt) = once {
         let mut tui = Tui::new();
         agent.attach_context();
+        agent.update_status(&mut tui);
+        agent.refresh_sessions(&mut tui);
         if !agent.handle_slash(&prompt, &mut tui) {
             agent.run_turn(&prompt, &mut tui)?;
         }

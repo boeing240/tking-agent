@@ -118,6 +118,8 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 `/model [provider|profile]`, `/clear`, `/resume [query]`, `/fork [id]`, `/attach`, `/open <path>`, `/panes`, `/focus <id>`, `/type <text>`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
 
+Custom commands: `%APPDATA%\tking-agent\commands\<name>.md` is available as `/name [args]` (names are lowercased and may contain letters, digits, `-` and `_`); the whole file body is sent to the model as the prompt with `$ARGUMENTS` replaced by the text typed after the name, and a first `# heading` line is also used as the completion and `/help` description. Custom commands appear in `/`-completion and `/help`; a file whose name matches a built-in command is ignored.
+
 Sessions are stored as JSONL under `%APPDATA%\tking-agent\sessions\<project-hash>\`. Memory notes and skills live in `%APPDATA%\tking-agent\memory\` and `%APPDATA%\tking-agent\skills\<name>\SKILL.md`.
 
 ## Build and test

@@ -503,6 +503,7 @@ impl Agent {
                 (info.id, detail)
             })
             .collect();
+        tui.custom_commands = slash::load_custom();
     }
 
     pub fn shutdown(&mut self) {
@@ -671,9 +672,40 @@ impl Agent {
             }
             SlashCommand::Todos => tui.print_line(&tools::render_todos(&self.todos)),
             SlashCommand::Usage => tui.print_line(&self.usage.summary()),
-            SlashCommand::Help => tui.print_line(&slash::help()),
+            SlashCommand::Help => tui.print_line(&slash::help_with(&tui.custom_commands)),
             SlashCommand::Unknown(name) => {
-                tui.print_line(&format!("unknown command /{name}\n{}", slash::help()))
+                let wanted = name.to_lowercase();
+                let custom = tui
+                    .custom_commands
+                    .iter()
+                    .find(|command| command.name == wanted)
+                    .cloned()
+                    .or_else(|| {
+                        slash::load_custom()
+                            .into_iter()
+                            .find(|command| command.name == wanted)
+                    });
+                match custom {
+                    Some(command) => {
+                        let prompt = command.expand(slash::arguments(line));
+                        let accent = tui.theme.accent;
+                        tui.print_styled(&format!("> {prompt}"), accent);
+                        if tui.is_interactive() {
+                            tui.begin_turn();
+                        }
+                        let result = self.run_turn(&prompt, tui);
+                        if tui.is_interactive() {
+                            tui.end_turn();
+                        }
+                        if let Err(err) = result {
+                            tui.print_styled(&format!("error: {err}"), tui.theme.error);
+                        }
+                    }
+                    None => tui.print_line(&format!(
+                        "unknown command /{name}\n{}",
+                        slash::help_with(&tui.custom_commands)
+                    )),
+                }
             }
         }
         self.update_status(tui);
@@ -4300,6 +4332,8 @@ mod tests {
             std::env::temp_dir().join(format!("tking-agent-hook-timeout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let pid = std::process::id();
+        let marker = format!("started-{pid}.txt");
         let mut agent = test_agent(&root, None);
         agent
             .config
@@ -4307,8 +4341,8 @@ mod tests {
             .insert("shell".to_owned(), Policy::Allow);
         agent.config.hooks.pre_tool.push(HookConfig {
             matcher: "shell".to_owned(),
-            command: "cmd /C \"ping -n 2 127.0.0.1 >nul & echo alive > marker.txt\"".to_owned(),
-            timeout_ms: 100,
+            command: format!("cmd /C \"echo started > {marker} & ping -n 30 127.0.0.99 >nul\""),
+            timeout_ms: 2_000,
         });
         agent.permissions = PermissionEngine::new(agent.config.clone());
         let mut tui = Tui::new();
@@ -4322,15 +4356,26 @@ mod tests {
         assert!(
             outcome
                 .content
-                .contains("blocked by pre_tool hook: timed out after 100 ms"),
+                .contains("blocked by pre_tool hook: timed out after 2000 ms"),
             "{}",
             outcome.content
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(1_500));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(
-            !root.join("marker.txt").exists(),
-            "the grandchild kept running after the hook timeout"
+            root.join(&marker).exists(),
+            "the grandchild did not start before the timeout"
+        );
+        let script = format!(
+            "$left = @(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like ('*started-' + '{pid}' + '.txt*') -and $_.ProcessId -ne $PID }} | ForEach-Object {{ $_.ProcessId.ToString() + ' ' + $_.Name }}); Write-Output ($left -join ';')"
+        );
+        let probe = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        let remaining = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        assert!(
+            remaining.is_empty(),
+            "processes survived the hook timeout: {remaining}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4367,6 +4412,48 @@ mod tests {
         assert!(payload.contains("\"tool\":\"shell\""), "{payload}");
         assert!(payload.contains("\"ok\":true"), "{payload}");
         assert!(payload.contains("hello-from-tool"), "{payload}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_command_expands_arguments_and_runs_a_turn() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-custom-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedProvider {
+            turns: Mutex::new(vec![vec![
+                StreamEvent::Text("reviewed".to_owned()),
+                StreamEvent::Done,
+            ]]),
+            delay: Duration::from_millis(1),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        tui.custom_commands = vec![slash::CustomCommand {
+            name: "review".to_owned(),
+            description: "Review changes".to_owned(),
+            template: "Look at $ARGUMENTS and report.".to_owned(),
+        }];
+        assert!(agent.handle_slash("/Review src/lib.rs", &mut tui));
+        assert!(
+            agent
+                .messages
+                .iter()
+                .any(|message| message.content == "Look at src/lib.rs and report."),
+            "{:?}",
+            agent.messages
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "Look at src/lib.rs and report.")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

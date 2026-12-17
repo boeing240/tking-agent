@@ -1,3 +1,91 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomCommand {
+    pub name: String,
+    pub description: String,
+    pub template: String,
+}
+
+impl CustomCommand {
+    pub fn expand(&self, arguments: &str) -> String {
+        self.template.replace("$ARGUMENTS", arguments)
+    }
+}
+
+pub fn commands_dir() -> PathBuf {
+    config::home().join("commands")
+}
+
+/// Loads `*.md` files from `dir` as user slash commands: the lowercased file
+/// stem is the name (built-in names win), the first `# heading` line is the
+/// description and the whole file is the prompt template with `$ARGUMENTS`
+/// replaced by the text typed after the command name.
+pub fn load_custom_from(dir: &Path) -> Vec<CustomCommand> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_markdown = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_markdown {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let name = stem.trim().to_lowercase();
+        let invokable = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_');
+        if !invokable || COMMANDS.iter().any(|command| command.name == name) {
+            continue;
+        }
+        let Ok(template) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let template = template.trim().to_owned();
+        if template.is_empty() {
+            continue;
+        }
+        let description = template
+            .lines()
+            .find_map(|line| line.strip_prefix("# "))
+            .map(|line| line.trim().to_owned())
+            .unwrap_or_else(|| "custom command".to_owned());
+        commands.push(CustomCommand {
+            name,
+            description,
+            template,
+        });
+    }
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands.dedup_by(|a, b| a.name == b.name);
+    commands
+}
+
+pub fn load_custom() -> Vec<CustomCommand> {
+    load_custom_from(&commands_dir())
+}
+
+/// The text typed after the command name, trimmed.
+pub fn arguments(line: &str) -> &str {
+    let line = line.trim();
+    let rest = line.strip_prefix('/').unwrap_or(line);
+    match rest.split_once(char::is_whitespace) {
+        Some((_, argument)) => argument.trim(),
+        None => "",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Model(Option<String>),
@@ -165,6 +253,24 @@ pub fn help() -> String {
     out
 }
 
+/// Built-in help plus a `Custom` group when user commands exist.
+pub fn help_with(custom: &[CustomCommand]) -> String {
+    let mut out = help();
+    if custom.is_empty() {
+        return out;
+    }
+    out.push_str("\nCustom\n");
+    for command in custom {
+        let usage = if command.template.contains("$ARGUMENTS") {
+            format!("/{} [args]", command.name)
+        } else {
+            format!("/{}", command.name)
+        };
+        out.push_str(&format!("  {usage:<14} {}\n", command.description));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +328,53 @@ mod tests {
         for command in COMMANDS {
             assert!(text.contains(&format!("/{}", command.name)));
         }
+    }
+
+    #[test]
+    fn custom_commands_load_from_markdown_and_expand_arguments() {
+        let dir = std::env::temp_dir().join(format!("tking-agent-commands-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("review.md"),
+            "# Review changes\nLook at $ARGUMENTS and report.\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.md"), "Summarize the open notes.\n").unwrap();
+        fs::write(dir.join("model.md"), "Shadows a built-in.\n").unwrap();
+        fs::write(dir.join("empty.md"), "  \n").unwrap();
+        fs::write(dir.join("My Review.md"), "Has a space.\n").unwrap();
+        fs::write(dir.join("Dup.md"), "Duplicate name.\n").unwrap();
+        fs::write(dir.join("dup.md"), "Duplicate name.\n").unwrap();
+        fs::write(dir.join("skip.txt"), "Not markdown.\n").unwrap();
+
+        let commands = load_custom_from(&dir);
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["dup", "notes", "review"]);
+        assert_eq!(commands[0].description, "custom command");
+        assert_eq!(commands[1].description, "custom command");
+        assert_eq!(commands[2].description, "Review changes");
+        assert_eq!(
+            commands[2].expand("src/lib.rs"),
+            "# Review changes\nLook at src/lib.rs and report."
+        );
+        assert_eq!(commands[1].expand("ignored"), "Summarize the open notes.");
+
+        let text = help_with(&commands);
+        assert!(text.contains("Custom\n"));
+        assert!(text.contains("  /review [args] Review changes"));
+        assert!(text.contains("  /notes "));
+        assert_eq!(help_with(&[]), help());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arguments_returns_text_after_the_command_name() {
+        assert_eq!(arguments("/review src/lib.rs"), "src/lib.rs");
+        assert_eq!(arguments("/review"), "");
+        assert_eq!(arguments("/review   two words  "), "two words");
     }
 }

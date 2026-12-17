@@ -272,6 +272,7 @@ pub struct Tui {
     pub providers: Vec<String>,
     pub profiles: Vec<String>,
     pub sessions: Vec<(String, String)>,
+    pub custom_commands: Vec<slash::CustomCommand>,
     history: Vec<String>,
     history_path: PathBuf,
     history_index: Option<usize>,
@@ -309,6 +310,7 @@ impl Tui {
             providers: Vec::new(),
             profiles: Vec::new(),
             sessions: Vec::new(),
+            custom_commands: Vec::new(),
             history: Vec::new(),
             history_path: config::home().join("history"),
             history_index: None,
@@ -333,6 +335,10 @@ impl Tui {
         self.raw = true;
         self.history = load_history(&self.history_path);
         Ok(())
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.raw
     }
 
     pub fn leave(&mut self) {
@@ -1039,7 +1045,7 @@ impl Tui {
         let chars: Vec<char> = self.input.chars().collect();
         let Some(space) = chars.iter().position(|ch| ch.is_whitespace()) else {
             let prefix: String = chars[1..].iter().collect::<String>().to_lowercase();
-            let items: Vec<CompletionItem> = slash::COMMANDS
+            let mut items: Vec<CompletionItem> = slash::COMMANDS
                 .iter()
                 .filter(|command| command.name.starts_with(&prefix))
                 .map(|command| CompletionItem {
@@ -1052,6 +1058,16 @@ impl Tui {
                     },
                 })
                 .collect();
+            items.extend(
+                self.custom_commands
+                    .iter()
+                    .filter(|command| command.name.starts_with(&prefix))
+                    .map(|command| CompletionItem {
+                        label: format!("/{}", command.name),
+                        detail: command.description.clone(),
+                        insert: format!("/{} ", command.name),
+                    }),
+            );
             if items.is_empty() {
                 return None;
             }
@@ -1890,6 +1906,23 @@ mod tests {
         let state = tui.completion().unwrap();
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.items[0].label, "smol");
+    }
+
+    #[test]
+    fn completion_includes_custom_commands() {
+        let mut tui = Tui::new();
+        tui.custom_commands = vec![slash::CustomCommand {
+            name: "review".to_owned(),
+            description: "Review changes".to_owned(),
+            template: "Look at $ARGUMENTS".to_owned(),
+        }];
+        type_text(&mut tui, "/rev");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "/review");
+        assert_eq!(state.items[0].detail, "Review changes");
+        tui.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tui.input, "/review ");
     }
 
     #[test]
