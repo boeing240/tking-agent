@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::cancel;
+use crate::cancel::{self, CancelToken};
 use crate::config::{Config, Policy};
 use crate::provider::{Message, Provider, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::tools::{self, BackgroundTasks, PersistentShell, TodoItem, ToolContext, ToolOutcome};
@@ -80,15 +80,8 @@ pub fn run(
 ) -> Result<String, String> {
     let mut state = WorkerState::new(root);
     state.messages.push(Message::user(prompt));
-    run_loop(
-        &mut state,
-        provider,
-        config,
-        root,
-        max_steps,
-        &cancel::requested,
-        None,
-    )
+    let cancel = CancelToken::new(cancel::requested);
+    run_loop(&mut state, provider, config, root, max_steps, &cancel, None)
 }
 
 fn run_loop(
@@ -97,13 +90,13 @@ fn run_loop(
     config: &Config,
     root: &Path,
     max_steps: usize,
-    cancelled: &dyn Fn() -> bool,
+    cancel: &CancelToken,
     progress: Option<&dyn Fn(&str)>,
 ) -> Result<String, String> {
     let max_steps = max_steps.clamp(1, MAX_STEPS);
     let mut last_text = String::new();
     for _ in 0..max_steps {
-        if cancelled() {
+        if cancel.requested() {
             return Err("cancelled".to_owned());
         }
         let request = Request {
@@ -114,7 +107,7 @@ fn run_loop(
         };
         let mut text = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
-        for event in stream_step(provider, &request, cancelled)? {
+        for event in stream_step(provider, &request, cancel)? {
             match event {
                 StreamEvent::Text(chunk) => {
                     if let Some(progress) = progress {
@@ -126,7 +119,7 @@ fn run_loop(
                 StreamEvent::Usage { .. } | StreamEvent::Done => {}
             }
         }
-        if cancelled() {
+        if cancel.requested() {
             return Err("cancelled".to_owned());
         }
         if let Some(progress) = progress
@@ -143,7 +136,7 @@ fn run_loop(
         }
         last_text = text;
         for call in calls {
-            if cancelled() {
+            if cancel.requested() {
                 return Err("cancelled".to_owned());
             }
             if let Some(progress) = progress {
@@ -162,7 +155,7 @@ fn run_loop(
                 &mut state.todos,
                 &mut state.background,
                 &mut state.shell,
-                cancelled,
+                cancel,
             );
             let mut content = outcome.content;
             if content.chars().count() > 8000 {
@@ -181,22 +174,27 @@ fn run_loop(
 fn stream_step(
     provider: &Arc<dyn Provider>,
     request: &Request,
-    cancelled: &dyn Fn() -> bool,
+    cancel: &CancelToken,
 ) -> Result<Vec<StreamEvent>, String> {
     let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
     let provider = Arc::clone(provider);
     let request = request.clone();
+    let stream_cancel = cancel.clone();
     thread::spawn(move || {
-        let result = provider.stream(&request, &mut |event| {
-            let _ = tx.send(Ok(event));
-        });
+        let result = provider.stream(
+            &request,
+            &mut |event| {
+                let _ = tx.send(Ok(event));
+            },
+            &stream_cancel,
+        );
         if let Err(err) = result {
             let _ = tx.send(Err(err));
         }
     });
     let mut events = Vec::new();
     loop {
-        if cancelled() {
+        if cancel.requested() {
             return Err("cancelled".to_owned());
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -216,9 +214,9 @@ fn run_call(
     todos: &mut Vec<TodoItem>,
     background: &mut BackgroundTasks,
     shell: &mut PersistentShell,
-    cancelled: &dyn Fn() -> bool,
+    cancel: &CancelToken,
 ) -> ToolOutcome {
-    if cancelled() {
+    if cancel.requested() {
         return ToolOutcome::err("cancelled");
     }
     match config.policy(&call.name) {
@@ -232,6 +230,7 @@ fn run_call(
                 return ToolOutcome::err(format!("`{}` is not available in a subagent", call.name));
             }
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            let cancel_fn = || cancel.requested();
             let mut ctx = ToolContext {
                 root: root.to_path_buf(),
                 config,
@@ -239,7 +238,7 @@ fn run_call(
                 todos,
                 background,
                 shell,
-                cancel: Some(cancelled),
+                cancel: Some(&cancel_fn),
                 tick: None,
                 interactive: false,
             };
@@ -413,14 +412,14 @@ pub fn spawn_background(
                 let shared = Arc::clone(&worker_shared);
                 move |chunk: &str| append_output(&shared, chunk)
             };
-            let cancelled = || worker_cancel.load(Ordering::SeqCst);
+            let cancel = CancelToken::flag(Arc::clone(&worker_cancel));
             let result = run_loop(
                 &mut state,
                 &provider,
                 &config,
                 &root,
                 max_steps,
-                &cancelled,
+                &cancel,
                 Some(&progress),
             );
             if worker_cancel.load(Ordering::SeqCst) {
@@ -616,6 +615,7 @@ mod tests {
             &self,
             request: &Request,
             on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &CancelToken,
         ) -> Result<(), String> {
             self.requests.lock().unwrap().push(request.clone());
             let mut turns = self.turns.lock().unwrap();
@@ -880,6 +880,7 @@ mod tests {
             &self,
             _request: &Request,
             on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &CancelToken,
         ) -> Result<(), String> {
             self.started.store(true, Ordering::SeqCst);
             for _ in 0..200 {
@@ -1372,6 +1373,7 @@ mod tests {
             &self,
             _request: &Request,
             on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &CancelToken,
         ) -> Result<(), String> {
             let _ = std::fs::write(self.main.join("a.txt"), "changed during run\n");
             let mut turns = self.turns.lock().unwrap();

@@ -162,12 +162,41 @@ impl Bridge {
         self.request("context.pane", params)
     }
 
+    pub fn context_pane_on(&mut self, pane: u64) -> Result<Value, String> {
+        self.request("context.pane", json!({"pane": pane}))
+    }
+
+    /// Resolves the shell pane the agent should read and type into. After a
+    /// restored layout the extension pane has no `linked` pane, so tking
+    /// falls back to the focused pane, which can be the agent itself; in that
+    /// case pick a shell pane from `workspace.list` instead.
+    pub fn shell_target(&mut self) -> Option<u64> {
+        if let Some(linked) = self.linked {
+            return Some(linked);
+        }
+        let list = self.workspace_list().ok();
+        if let Ok(context) = self.context_pane() {
+            let pane = context["pane"].as_u64().unwrap_or(0);
+            let other = pane != 0 && (self.pane == 0 || pane != self.pane);
+            let shell = list.as_ref().is_none_or(|list| is_shell_pane(list, pane));
+            if other && shell {
+                return Some(pane);
+            }
+        }
+        let list = list?;
+        pick_shell_pane(&list, self.pane)
+    }
+
     pub fn pane_run(&mut self, text: &str) -> Result<Value, String> {
         let mut params = json!({"text": text});
         if let Some(linked) = self.linked {
             params["pane"] = json!(linked);
         }
         self.request("pane.run", params)
+    }
+
+    pub fn pane_run_on(&mut self, pane: u64, text: &str) -> Result<Value, String> {
+        self.request("pane.run", json!({"text": text, "pane": pane}))
     }
 
     pub fn pane_type(&mut self, text: &str) -> Result<u64, String> {
@@ -179,6 +208,16 @@ impl Bridge {
             params["pane"] = json!(linked);
         }
         let result = self.request("pane.type", params)?;
+        result["pane"]
+            .as_u64()
+            .ok_or_else(|| "pane.type returned no pane".to_owned())
+    }
+
+    pub fn pane_type_on(&mut self, pane: u64, text: &str) -> Result<u64, String> {
+        if !self.has_permission("terminal.input") {
+            return Err("terminal.input permission not granted".to_owned());
+        }
+        let result = self.request("pane.type", json!({"text": text, "pane": pane}))?;
         result["pane"]
             .as_u64()
             .ok_or_else(|| "pane.type returned no pane".to_owned())
@@ -249,6 +288,35 @@ impl Bridge {
         self.request("notify", json!({"title": title, "body": body}))?;
         Ok(())
     }
+}
+
+fn is_shell_pane(list: &Value, pane: u64) -> bool {
+    list["panes"].as_array().is_some_and(|panes| {
+        panes
+            .iter()
+            .any(|item| item["pane"].as_u64() == Some(pane) && item["extension"].is_null())
+    })
+}
+
+fn pick_shell_pane(list: &Value, own_pane: u64) -> Option<u64> {
+    let panes = list["panes"].as_array()?;
+    let own_tab = panes
+        .iter()
+        .find(|pane| pane["pane"].as_u64() == Some(own_pane))
+        .and_then(|pane| pane["tab"].as_u64());
+    let shell = |pane: &Value| {
+        pane["extension"].is_null() && pane["pane"].as_u64().is_some_and(|id| id != own_pane)
+    };
+    let same_tab = panes
+        .iter()
+        .find(|pane| shell(pane) && own_tab.is_some() && pane["tab"].as_u64() == own_tab);
+    let focused = panes
+        .iter()
+        .find(|pane| shell(pane) && pane["focused"].as_bool() == Some(true));
+    same_tab
+        .or(focused)
+        .or_else(|| panes.iter().find(|pane| shell(pane)))
+        .and_then(|pane| pane["pane"].as_u64())
 }
 
 fn choose_index(value: &Value) -> Option<usize> {
@@ -457,5 +525,55 @@ mod tests {
         assert_eq!(summary.chars().count(), 11);
         assert!(summary.ends_with('…'));
         assert_eq!(summarize_result(&json!({"ok": true}), 100), "{\"ok\":true}");
+    }
+
+    #[test]
+    fn pick_shell_pane_skips_the_agent_pane_and_prefers_its_tab() {
+        let list = json!({
+            "panes": [
+                {"pane": 12, "tab": 0, "focused": true, "extension": "agent.agent", "cwd": null},
+                {"pane": 5, "tab": 0, "focused": false, "extension": null, "cwd": "C:\\Users\\jouyj\\code\\tking"},
+                {"pane": 7, "tab": 1, "focused": false, "extension": null, "cwd": "C:\\Users\\jouyj"}
+            ]
+        });
+        assert_eq!(pick_shell_pane(&list, 12), Some(5));
+        assert_eq!(pick_shell_pane(&list, 0), Some(5));
+        assert_eq!(pick_shell_pane(&list, 99), Some(5));
+        assert_eq!(pick_shell_pane(&json!({"panes": []}), 12), None);
+    }
+
+    #[test]
+    fn shell_target_skips_a_focused_extension_pane() {
+        let mut bridge = Bridge::fake(|method, _| match method {
+            "context.pane" => Ok(json!({"pane": 20})),
+            "workspace.list" => Ok(json!({
+                "panes": [
+                    {"pane": 12, "tab": 0, "focused": false, "extension": "agent.agent"},
+                    {"pane": 20, "tab": 0, "focused": true, "extension": "omo.omo"},
+                    {"pane": 5, "tab": 0, "focused": false, "extension": null}
+                ]
+            })),
+            _ => Err("unexpected request".to_owned()),
+        });
+        bridge.pane = 12;
+        assert_eq!(bridge.shell_target(), Some(5));
+    }
+
+    #[test]
+    fn pick_shell_pane_falls_back_to_the_focused_shell() {
+        let list = json!({
+            "panes": [
+                {"pane": 12, "tab": 0, "focused": true, "extension": "agent.agent", "cwd": null},
+                {"pane": 7, "tab": 1, "focused": false, "extension": null, "cwd": "C:\\Users\\jouyj"}
+            ]
+        });
+        assert_eq!(pick_shell_pane(&list, 12), Some(7));
+        let focused = json!({
+            "panes": [
+                {"pane": 12, "tab": 0, "focused": false, "extension": "agent.agent", "cwd": null},
+                {"pane": 8, "tab": 1, "focused": true, "extension": null, "cwd": "C:\\tmp"}
+            ]
+        });
+        assert_eq!(pick_shell_pane(&focused, 12), Some(8));
     }
 }

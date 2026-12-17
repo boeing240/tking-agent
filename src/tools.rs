@@ -956,8 +956,13 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
         if !bridge.has_permission("terminal.input") {
             return Err("terminal.input permission not granted".to_owned());
         }
-        bridge.pane_run(&command)?;
-        let target = bridge.linked;
+        let Some(target_pane) = bridge.shell_target() else {
+            return Err(
+                "visible shell needs a shell pane in tking; run the command without visible"
+                    .to_owned(),
+            );
+        };
+        bridge.pane_run_on(target_pane, &command)?;
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut finished = None;
         while Instant::now() < deadline {
@@ -965,12 +970,11 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
                 return Err("cancelled".to_owned());
             }
             if let Some(event) = bridge.poll_event() {
-                if event["event"].as_str() == Some("command_finished") {
-                    let pane = event["params"]["pane"].as_u64();
-                    if target.is_none() || pane == target {
-                        finished = Some(event);
-                        break;
-                    }
+                if event["event"].as_str() == Some("command_finished")
+                    && event["params"]["pane"].as_u64() == Some(target_pane)
+                {
+                    finished = Some(event);
+                    break;
                 }
                 continue;
             }
@@ -984,7 +988,7 @@ fn tool_shell(args: &Value, ctx: &mut ToolContext<'_>) -> Result<String, String>
             "exit: {exit}\ncommand: {}\n",
             event["params"]["command"].as_str().unwrap_or(&command)
         );
-        if let Ok(pane) = bridge.context_pane() {
+        if let Ok(pane) = bridge.context_pane_on(target_pane) {
             if let Some(text) = pane["viewport"].as_str() {
                 output.push_str("viewport:\n");
                 output.push_str(&tail_chars(text, 4000));

@@ -120,7 +120,8 @@ impl Agent {
         let mut selection = None;
         let mut root = std::env::current_dir().map_err(|err| err.to_string())?;
         if let Some(bridge) = bridge.as_mut()
-            && let Ok(value) = bridge.context_pane()
+            && let Some(pane) = bridge.shell_target()
+            && let Ok(value) = bridge.context_pane_on(pane)
         {
             if let Some(cwd) = value["cwd"].as_str()
                 && Path::new(cwd).is_dir()
@@ -366,15 +367,18 @@ impl Agent {
         let Some(bridge) = self.bridge.as_mut() else {
             return Err("no tking bridge (run the agent inside tking)".to_owned());
         };
-        let result = bridge.pane_type(text)?;
+        let Some(pane) = bridge.shell_target() else {
+            return Err("no shell pane in tking to type into".to_owned());
+        };
+        let result = bridge.pane_type_on(pane, text)?;
         Ok(format!("typed into pane {result}"))
     }
 
     pub fn attach_context(&mut self) {
-        let Some(bridge) = self.bridge.as_mut() else {
-            return;
-        };
-        if let Ok(value) = bridge.context_pane() {
+        if let Some(bridge) = self.bridge.as_mut()
+            && let Some(pane) = bridge.shell_target()
+            && let Ok(value) = bridge.context_pane_on(pane)
+        {
             self.selection = value["selection"]
                 .as_str()
                 .filter(|text| !text.is_empty())
@@ -850,10 +854,16 @@ impl Agent {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
         let provider = Arc::clone(&self.provider);
         let request_clone = request.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let stream_cancel = cancel::CancelToken::flag(Arc::clone(&cancel_flag));
         let handle = thread::spawn(move || {
-            let result = provider.stream(&request_clone, &mut |event| {
-                let _ = tx.send(Ok(event));
-            });
+            let result = provider.stream(
+                &request_clone,
+                &mut |event| {
+                    let _ = tx.send(Ok(event));
+                },
+                &stream_cancel,
+            );
             if let Err(err) = result {
                 let _ = tx.send(Err(err));
             }
@@ -872,6 +882,7 @@ impl Agent {
                 && key.kind != KeyEventKind::Release
             {
                 if key.code == KeyCode::Esc {
+                    cancel_flag.store(true, Ordering::SeqCst);
                     cancelled = true;
                     break;
                 }
@@ -880,6 +891,7 @@ impl Agent {
                         .modifiers
                         .contains(crossterm::event::KeyModifiers::CONTROL)
                 {
+                    cancel_flag.store(true, Ordering::SeqCst);
                     cancelled = true;
                     self.quit_requested = true;
                     break;
@@ -1610,10 +1622,16 @@ impl Agent {
         };
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
         let request_clone = request.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let stream_cancel = cancel::CancelToken::flag(Arc::clone(&cancel_flag));
         let handle = thread::spawn(move || {
-            let result = provider.stream(&request_clone, &mut |event| {
-                let _ = tx.send(Ok(event));
-            });
+            let result = provider.stream(
+                &request_clone,
+                &mut |event| {
+                    let _ = tx.send(Ok(event));
+                },
+                &stream_cancel,
+            );
             if let Err(err) = result {
                 let _ = tx.send(Err(err));
             }
@@ -1629,6 +1647,7 @@ impl Agent {
                 && key.kind != KeyEventKind::Release
                 && key.code == KeyCode::Esc
             {
+                cancel_flag.store(true, Ordering::SeqCst);
                 cancelled = true;
                 break;
             }
@@ -3539,6 +3558,7 @@ mod tests {
             &self,
             request: &Request,
             on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &cancel::CancelToken,
         ) -> Result<(), String> {
             self.requests.lock().unwrap().push(request.clone());
             thread::sleep(self.delay);
@@ -4111,6 +4131,7 @@ mod tests {
             &self,
             _request: &Request,
             on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &cancel::CancelToken,
         ) -> Result<(), String> {
             let _ = std::fs::write(self.root.join("a.txt"), "changed during run\n");
             let mut turns = self.turns.lock().unwrap();
