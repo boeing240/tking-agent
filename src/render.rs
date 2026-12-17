@@ -10,6 +10,10 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const PREVIEW_LINES: usize = 6;
 const PREVIEW_CHARS: usize = 120;
 
+fn more_lines_hint(count: usize) -> String {
+    format!("… {count} more lines (see tool output)")
+}
+
 pub fn spinner_frame(tick: usize) -> char {
     SPINNER[tick % SPINNER.len()]
 }
@@ -639,10 +643,7 @@ pub fn diff_preview(name: &str, args: &str, theme: &Theme) -> Vec<String> {
         })
         .collect();
     if total > PREVIEW_LINES {
-        lines.push(paint(
-            &format!("… {} more lines", total - PREVIEW_LINES),
-            theme.dim,
-        ));
+        lines.push(paint(&more_lines_hint(total - PREVIEW_LINES), theme.dim));
     }
     lines
 }
@@ -709,7 +710,7 @@ pub fn tool_result_lines(
         .map(|line| truncate_chars(&line, PREVIEW_CHARS))
         .collect();
     if total > PREVIEW_LINES {
-        lines.push(format!("… {} more lines", total - PREVIEW_LINES));
+        lines.push(more_lines_hint(total - PREVIEW_LINES));
     }
     (icon, header, lines)
 }
@@ -984,7 +985,37 @@ mod tests {
         let outcome = ToolOutcome::ok(many);
         let (_, _, preview) = tool_result_lines("grep", &outcome, Duration::from_millis(10));
         assert_eq!(preview.len(), PREVIEW_LINES + 1);
-        assert_eq!(preview.last().unwrap(), "… 4 more lines");
+        assert_eq!(preview.last().unwrap(), "… 4 more lines (see tool output)");
+    }
+
+    #[test]
+    fn long_tool_output_collapses_at_the_threshold_with_a_counter() {
+        let lines: String = (0..PREVIEW_LINES)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, _, preview) = tool_result_lines(
+            "grep",
+            &ToolOutcome::ok(lines.clone()),
+            Duration::from_millis(10),
+        );
+        assert_eq!(preview.len(), PREVIEW_LINES);
+        assert!(!preview.iter().any(|line| line.contains("more lines")));
+
+        let longer = format!("{lines}\nline {PREVIEW_LINES}");
+        let (_, _, preview) =
+            tool_result_lines("grep", &ToolOutcome::ok(longer), Duration::from_millis(10));
+        assert_eq!(preview.len(), PREVIEW_LINES + 1);
+        assert_eq!(preview.last().unwrap(), "… 1 more lines (see tool output)");
+
+        let longer: String = (0..PREVIEW_LINES + 5)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, _, preview) =
+            tool_result_lines("read", &ToolOutcome::ok(longer), Duration::from_millis(10));
+        assert_eq!(preview.len(), PREVIEW_LINES + 1);
+        assert_eq!(preview.last().unwrap(), "… 5 more lines (see tool output)");
     }
 
     #[test]
@@ -1034,7 +1065,10 @@ mod tests {
         let args = serde_json::json!({"content": content}).to_string();
         let lines = diff_preview("write", &args, &theme);
         assert_eq!(lines.len(), PREVIEW_LINES + 1);
-        assert_eq!(strip_ansi(lines.last().unwrap()), "… 3 more lines");
+        assert_eq!(
+            strip_ansi(lines.last().unwrap()),
+            "… 3 more lines (see tool output)"
+        );
 
         let args = serde_json::json!({"old": "", "new": "a\nb"}).to_string();
         let lines = diff_preview("edit", &args, &theme);
