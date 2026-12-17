@@ -90,6 +90,7 @@ pub fn arguments(line: &str) -> &str {
 pub enum SlashCommand {
     Model(Option<String>),
     Clear,
+    Compact,
     Resume(Option<String>),
     Sessions(Option<String>),
     Fork(Option<String>),
@@ -128,6 +129,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "clear",
         args: "",
         description: "start a new session",
+        group: "Session",
+    },
+    CommandInfo {
+        name: "compact",
+        args: "",
+        description: "summarize older messages now",
         group: "Session",
     },
     CommandInfo {
@@ -243,6 +250,7 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
     Some(match name {
         "model" => SlashCommand::Model(argument),
         "clear" => SlashCommand::Clear,
+        "compact" => SlashCommand::Compact,
         "resume" => SlashCommand::Resume(argument),
         "sessions" => SlashCommand::Sessions(argument),
         "fork" => SlashCommand::Fork(argument),
@@ -315,6 +323,7 @@ mod tests {
             Some(SlashCommand::Model(Some("anthropic".to_owned())))
         );
         assert_eq!(parse("/clear"), Some(SlashCommand::Clear));
+        assert_eq!(parse("/compact"), Some(SlashCommand::Compact));
         assert_eq!(
             parse("/resume abc"),
             Some(SlashCommand::Resume(Some("abc".to_owned())))
@@ -373,6 +382,7 @@ mod tests {
         assert!(text.contains("Session\n"));
         assert!(text.contains("  /model [name]"));
         assert!(text.contains("  /clear "));
+        assert!(text.contains("  /compact "));
         assert!(text.contains("Workspace\n"));
         assert!(text.contains("Info\n"));
         for command in COMMANDS {

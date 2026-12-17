@@ -45,7 +45,7 @@ use crate::tools::{
     BackgroundTasks, PersistentShell, TodoItem, TodoStatus, ToolContext, ToolOutcome,
 };
 use crate::tui::{InputAction, PickerItem, Tui};
-use crate::usage::{Usage, estimate_tokens};
+use crate::usage::{Usage, estimate_bytes, estimate_tokens};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_000;
 const DEFAULT_COMPACT_AT: f64 = 0.75;
@@ -235,7 +235,7 @@ impl Agent {
             self.lsp.stop_all();
             self.lsp = LspManager::new(self.config.lsp_servers.clone());
         }
-        self.usage.apply_cost(self.provider.model(), &self.config);
+        self.usage.reprice(&self.config);
         tui.print_line("config reloaded");
         true
     }
@@ -469,13 +469,8 @@ impl Agent {
     }
 
     pub fn build_status_right(&self) -> Vec<String> {
-        let mut parts = vec![
-            format!(
-                "tokens {}/{}",
-                self.usage.input_tokens, self.usage.output_tokens
-            ),
-            format!("${:.4}", self.usage.cost),
-        ];
+        let (input, output, cost) = self.usage.display(self.provider.model(), &self.config);
+        let mut parts = vec![format!("tokens {input}/{output}"), format!("${cost:.4}")];
         if let Some(bridge) = &self.bridge {
             match bridge.linked {
                 Some(linked) => parts.push(format!("pane {linked}")),
@@ -634,6 +629,7 @@ impl Agent {
                 Ok(()) => tui.print_line(&format!("new session {}", self.session.id())),
                 Err(err) => tui.print_line(&format!("error: {err}")),
             },
+            SlashCommand::Compact => self.compact_now(tui),
             SlashCommand::Resume(None) => {
                 let list = display_sessions(&self.root);
                 if list.is_empty() {
@@ -953,7 +949,6 @@ impl Agent {
             assistant.tool_calls = calls.clone();
             self.session.append(&assistant)?;
             self.messages.push(assistant);
-            self.usage.apply_cost(self.provider.model(), &self.config);
             if calls.is_empty() {
                 if self.plan_mode {
                     tui.print_line("[plan mode] accept the plan to execute it");
@@ -1018,6 +1013,18 @@ impl Agent {
         request: &Request,
         tui: &mut Tui,
     ) -> Result<(String, Vec<ToolCall>, bool), String> {
+        let result = self.stream_step_inner(request, tui);
+        self.usage.clear_live();
+        self.update_status(tui);
+        tui.refresh_footer();
+        result
+    }
+
+    fn stream_step_inner(
+        &mut self,
+        request: &Request,
+        tui: &mut Tui,
+    ) -> Result<(String, Vec<ToolCall>, bool), String> {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
         let provider = Arc::clone(&self.provider);
         let request_clone = request.clone();
@@ -1035,6 +1042,10 @@ impl Agent {
                 let _ = tx.send(Err(err));
             }
         });
+        let estimate_input: u64 = request.messages.iter().map(estimate_message).sum();
+        self.usage.set_live(estimate_input, 0);
+        tui.status_right = self.build_status_right();
+        tui.refresh_footer();
         let mut text = String::new();
         let mut calls = Vec::new();
         let mut turn_input = 0u64;
@@ -1062,14 +1073,23 @@ impl Agent {
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => {
+                    text.push_str(&chunk);
+                    self.usage
+                        .set_live(estimate_input, estimate_stream_output(&text, &calls));
+                    tui.status_right = self.build_status_right();
                     if !streaming {
                         streaming = true;
                         tui.set_phase("streaming");
                     }
                     tui.stream_chunk(&chunk);
-                    text.push_str(&chunk);
                 }
-                Ok(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
+                Ok(Ok(StreamEvent::ToolCall(call))) => {
+                    calls.push(call);
+                    self.usage
+                        .set_live(estimate_input, estimate_stream_output(&text, &calls));
+                    tui.status_right = self.build_status_right();
+                    tui.refresh_footer();
+                }
                 Ok(Ok(StreamEvent::Usage { input, output })) => {
                     turn_input += input;
                     turn_output += output;
@@ -1093,23 +1113,13 @@ impl Agent {
         }
         if !cancelled {
             if turn_input == 0 {
-                turn_input = request
-                    .messages
-                    .iter()
-                    .map(|message| estimate_tokens(&message.content))
-                    .sum();
+                turn_input = estimate_input;
             }
             if turn_output == 0 {
-                let mut out = text.clone();
-                for call in &calls {
-                    out.push_str(&call.name);
-                    out.push_str(&call.arguments);
-                }
-                turn_output = estimate_tokens(&out);
+                turn_output = estimate_stream_output(&text, &calls);
             }
-            self.usage.add(turn_input, turn_output);
-            self.update_status(tui);
-            tui.refresh_footer();
+            self.usage
+                .add_for(&request.model, turn_input, turn_output, &self.config);
         }
         Ok((text, calls, cancelled))
     }
@@ -1710,6 +1720,36 @@ impl Agent {
         Ok(drained)
     }
 
+    /// Manual `/compact`: summarizes everything before the last user turn
+    /// even when the automatic threshold was not reached. The current turn
+    /// stays intact when it fits the keep budget; otherwise only the last
+    /// user prompt is kept, the same fallback as overflow recovery.
+    fn compact_now(&mut self, tui: &mut Tui) {
+        let Some(last_user) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user")
+        else {
+            tui.print_line("[nothing to compact]");
+            return;
+        };
+        let has_older = self.messages[..last_user]
+            .iter()
+            .any(|message| message.role != "system");
+        if !has_older {
+            tui.print_line("[nothing to compact]");
+            return;
+        }
+        let interactive = tui.is_interactive();
+        if interactive {
+            tui.begin_turn();
+        }
+        let _ = self.compact(tui, true);
+        if interactive {
+            tui.end_turn();
+        }
+    }
+
     fn maybe_compact(&mut self, tui: &mut Tui) {
         let window = self.context_window();
         let compact_at = self
@@ -1832,13 +1872,14 @@ impl Agent {
 
     fn summarize_with_model(&mut self, messages: &[Message], tui: &mut Tui) -> SummaryOutcome {
         let provider = self.compact_provider();
+        let model = provider.model().to_owned();
         let mut input = Vec::with_capacity(messages.len() + 1);
         input.push(Message::system(
             "You summarize earlier conversation for an ongoing coding session. Keep file paths, decisions, commands, errors and open tasks. Reply with a concise summary only.",
         ));
         input.extend(messages.iter().cloned());
         let request = Request {
-            model: provider.model().to_owned(),
+            model: model.clone(),
             messages: input,
             tools: Vec::new(),
             max_tokens: self.config.max_tokens,
@@ -1877,7 +1918,9 @@ impl Agent {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => text.push_str(&chunk),
                 Ok(Ok(StreamEvent::Usage { input, output })) => {
-                    self.usage.add(input, output);
+                    self.usage.add_for(&model, input, output, &self.config);
+                    self.update_status(tui);
+                    tui.refresh_footer();
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(_)) => {
@@ -2161,6 +2204,15 @@ fn summarize_messages(messages: &[Message]) -> String {
         }
     }
     truncate_chars(&out, 4000)
+}
+
+fn estimate_stream_output(text: &str, calls: &[ToolCall]) -> u64 {
+    let bytes = text.len()
+        + calls
+            .iter()
+            .map(|call| call.name.len() + call.arguments.len())
+            .sum::<usize>();
+    estimate_bytes(bytes)
 }
 
 fn estimate_message(message: &Message) -> u64 {
@@ -4204,6 +4256,494 @@ mod tests {
         agent.maybe_compact(&mut tui);
         assert_eq!(agent.messages.len(), 12);
         assert!(provider.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_compact_summarizes_older_turns_below_the_auto_threshold() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-manual-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "scripted-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("short summary".to_owned()),
+                StreamEvent::Usage {
+                    input: 1000,
+                    output: 500,
+                },
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        agent.messages = vec![
+            Message::user("first question"),
+            Message::assistant("first answer"),
+            Message::user("second question"),
+            Message::assistant("second answer"),
+            Message::user("third question"),
+            Message::assistant("third answer"),
+        ];
+        let mut tui = Tui::new();
+        agent.maybe_compact(&mut tui);
+        assert_eq!(agent.messages.len(), 6);
+        assert!(provider.requests.lock().unwrap().is_empty());
+
+        assert!(agent.handle_slash("/compact", &mut tui));
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].tools.is_empty(), "summarization sends no tools");
+        let summarized: Vec<&str> = requests[0]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(summarized.contains(&"first answer"), "{summarized:?}");
+        assert!(summarized.contains(&"second answer"), "{summarized:?}");
+        assert!(!summarized.contains(&"third question"), "{summarized:?}");
+        drop(requests);
+
+        assert_eq!(agent.messages.len(), 3);
+        assert_eq!(agent.messages[0].role, "system");
+        assert!(agent.messages[0].content.contains("short summary"));
+        assert_eq!(agent.messages[1].content, "third question");
+        assert_eq!(agent.messages[2].content, "third answer");
+        let persisted = agent.session.load().unwrap();
+        assert_eq!(persisted.len(), 3);
+        assert!(persisted[0].content.contains("short summary"));
+        assert_eq!(persisted[1].content, "third question");
+
+        let summary = &agent.usage.models["scripted-model"];
+        assert_eq!((summary.input_tokens, summary.output_tokens), (1000, 500));
+        assert!((summary.cost - 0.006).abs() < 1e-9);
+        assert!((agent.usage.cost - 0.006).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_compact_reports_nothing_without_older_history() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-manual-compact-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+
+        assert!(agent.handle_slash("/compact", &mut tui));
+        assert!(agent.messages.is_empty());
+
+        agent.messages = vec![
+            Message::user("only question"),
+            Message::assistant("only answer"),
+        ];
+        assert!(agent.handle_slash("/compact", &mut tui));
+        assert_eq!(agent.messages.len(), 2);
+        assert_eq!(agent.messages[0].content, "only question");
+        assert_eq!(agent.messages[1].content, "only answer");
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_right_merges_live_stream_estimate_with_committed_usage() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-live-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "local-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent
+            .usage
+            .add_for("local-model", 1_000_000, 0, &agent.config);
+        let parts = agent.build_status_right();
+        assert_eq!(parts[0], "tokens 1000000/0");
+        assert_eq!(parts[1], "$2.0000");
+
+        agent.usage.set_live(500_000, 250_000);
+        let parts = agent.build_status_right();
+        assert_eq!(parts[0], "tokens 1500000/250000");
+        assert_eq!(parts[1], "$5.0000");
+
+        agent.usage.clear_live();
+        let parts = agent.build_status_right();
+        assert_eq!(parts[0], "tokens 1000000/0");
+        assert_eq!(parts[1], "$2.0000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turn_usage_is_priced_per_model_and_updates_the_status() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-turn-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "scripted-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent.provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("hello".to_owned()),
+                StreamEvent::Usage {
+                    input: 1_000_000,
+                    output: 500_000,
+                },
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut tui = Tui::new();
+        agent.run_turn("hi", &mut tui).unwrap();
+
+        assert_eq!(agent.usage.input_tokens, 1_000_000);
+        assert_eq!(agent.usage.output_tokens, 500_000);
+        assert!((agent.usage.cost - 6.0).abs() < 1e-9);
+        assert_eq!(agent.usage.live, None);
+        let model = &agent.usage.models["scripted-model"];
+        assert_eq!(
+            (model.input_tokens, model.output_tokens),
+            (1_000_000, 500_000)
+        );
+        assert!((model.cost - 6.0).abs() < 1e-9);
+        assert!(
+            tui.status_right
+                .iter()
+                .any(|part| part == "tokens 1000000/500000"),
+            "{:?}",
+            tui.status_right
+        );
+        assert!(
+            tui.status_right.iter().any(|part| part == "$6.0000"),
+            "{:?}",
+            tui.status_right
+        );
+        let summary = agent.usage.summary();
+        assert!(
+            summary.contains("\n  scripted-model: in 1000000 / out 500000 tokens, $6.0000"),
+            "{summary}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_estimate_fallback_prices_estimated_usage() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-usage-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "scripted-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent.provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Ok(vec![
+                StreamEvent::Text("hello world".to_owned()),
+                StreamEvent::Done,
+            ])]),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut tui = Tui::new();
+        agent.run_turn("hi", &mut tui).unwrap();
+
+        let model = &agent.usage.models["scripted-model"];
+        assert!(model.input_tokens > 0);
+        assert_eq!(model.output_tokens, estimate_tokens("hello world"));
+        let expected = model.input_tokens as f64 * 2.0 / 1_000_000.0
+            + model.output_tokens as f64 * 8.0 / 1_000_000.0;
+        assert!((model.cost - expected).abs() < 1e-12);
+        assert!((agent.usage.cost - expected).abs() < 1e-12);
+        assert_eq!(agent.usage.live, None);
+        let parts = agent.build_status_right();
+        assert_eq!(
+            parts[0],
+            format!(
+                "tokens {}/{}",
+                agent.usage.input_tokens, agent.usage.output_tokens
+            )
+        );
+        assert_eq!(parts[1], format!("${expected:.4}"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_error_clears_the_live_estimate() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-live-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "scripted-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent.provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![Err("HTTP 500: upstream busy".to_owned())]),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut tui = Tui::new();
+        let err = agent.run_turn("hi", &mut tui).unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert_eq!(agent.usage.live, None);
+        assert_eq!(agent.usage.input_tokens, 0);
+        assert_eq!(agent.usage.output_tokens, 0);
+        let parts = agent.build_status_right();
+        assert_eq!(parts[0], "tokens 0/0");
+        assert_eq!(parts[1], "$0.0000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turn_usage_accumulates_across_tool_steps() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-usage-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "file body").unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "scripted-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        let provider = Arc::new(ScriptedErrorProvider {
+            turns: Mutex::new(vec![
+                Ok(vec![
+                    StreamEvent::Text("checking".to_owned()),
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({"path": "a.txt"}).to_string(),
+                    }),
+                    StreamEvent::Usage {
+                        input: 100,
+                        output: 50,
+                    },
+                    StreamEvent::Done,
+                ]),
+                Ok(vec![
+                    StreamEvent::Text("done".to_owned()),
+                    StreamEvent::Usage {
+                        input: 200,
+                        output: 25,
+                    },
+                    StreamEvent::Done,
+                ]),
+            ]),
+            requests: Mutex::new(Vec::new()),
+        });
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        agent.run_turn("inspect a.txt", &mut tui).unwrap();
+
+        assert_eq!(agent.usage.input_tokens, 300);
+        assert_eq!(agent.usage.output_tokens, 75);
+        let model = &agent.usage.models["scripted-model"];
+        assert_eq!((model.input_tokens, model.output_tokens), (300, 75));
+        let expected = 300.0 * 2.0 / 1_000_000.0 + 75.0 * 8.0 / 1_000_000.0;
+        assert!((agent.usage.cost - expected).abs() < 1e-12);
+        assert_eq!(agent.usage.live, None);
+        let parts = agent.build_status_right();
+        assert_eq!(parts[0], "tokens 300/75");
+        assert_eq!(parts[1], "$0.0012");
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.role == "tool" && message.content.contains("file body")),
+            "tool result missing from the second step"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_bills_a_distinct_compact_model() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-compact-billing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let server = crate::provider::tests::serve_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"compact summary\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\ndata: [DONE]\n\n",
+        );
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "compact".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: format!("http://127.0.0.1:{}", server.port),
+            model: "compact-model".to_owned(),
+            context_window: None,
+        });
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "compact".to_owned(),
+                model: Some("compact-model".to_owned()),
+                context_window: None,
+            },
+        );
+        agent.config.cost.insert(
+            "compact-model".to_owned(),
+            config::CostEntry {
+                input: 1.0,
+                output: 2.0,
+            },
+        );
+        agent.config.cost.insert(
+            "local-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent.messages = vec![
+            Message::user("first question"),
+            Message::assistant("first answer"),
+            Message::user("second question"),
+            Message::assistant("second answer"),
+        ];
+        let mut tui = Tui::new();
+        assert!(agent.handle_slash("/compact", &mut tui));
+
+        assert_eq!(agent.messages.len(), 3);
+        assert!(agent.messages[0].content.contains("compact summary"));
+        let captured = server.captured.lock().unwrap().clone();
+        assert!(
+            captured.contains("\"model\":\"compact-model\""),
+            "{captured}"
+        );
+        let model = &agent.usage.models["compact-model"];
+        assert_eq!((model.input_tokens, model.output_tokens), (1000, 500));
+        assert!((model.cost - 0.002).abs() < 1e-9);
+        assert!((agent.usage.cost - 0.002).abs() < 1e-9);
+        assert!(!agent.usage.models.contains_key("local-model"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_model_keeps_earlier_model_costs() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-switch-cost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        agent.config.cost.insert(
+            "local-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent.config.cost.insert(
+            "other-model".to_owned(),
+            config::CostEntry {
+                input: 0.5,
+                output: 1.0,
+            },
+        );
+        agent
+            .usage
+            .add_for("local-model", 1_000_000, 500_000, &agent.config);
+        assert!((agent.usage.cost - 6.0).abs() < 1e-9);
+
+        agent.switch_provider("other").unwrap();
+        assert_eq!(agent.provider.model(), "other-model");
+        assert!((agent.usage.cost - 6.0).abs() < 1e-9);
+        assert!((agent.usage.models["local-model"].cost - 6.0).abs() < 1e-9);
+        assert!(!agent.usage.models.contains_key("other-model"));
+        let parts = agent.build_status_right();
+        assert_eq!(parts[1], "$6.0000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_reload_reprices_recorded_usage() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-reload-reprice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut file_config = Config::default();
+        file_config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        file_config.default_provider = "local".to_owned();
+        file_config.cost.insert(
+            "local-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, serde_json::to_string(&file_config).unwrap()).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.cost.insert(
+            "local-model".to_owned(),
+            config::CostEntry {
+                input: 2.0,
+                output: 8.0,
+            },
+        );
+        agent
+            .usage
+            .add_for("local-model", 1_000_000, 0, &agent.config);
+        assert!((agent.usage.cost - 2.0).abs() < 1e-9);
+
+        file_config.cost.get_mut("local-model").unwrap().input = 4.0;
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(&config_path, serde_json::to_string(&file_config).unwrap()).unwrap();
+        let mut tui = Tui::new();
+        assert!(agent.reload_if_changed(&mut tui));
+        assert!((agent.usage.cost - 4.0).abs() < 1e-9);
+        assert!((agent.usage.models["local-model"].cost - 4.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&root);
     }
 
