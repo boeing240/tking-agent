@@ -101,11 +101,8 @@ pub trait Provider: Send + Sync {
     ) -> Result<(), String>;
 }
 
-pub fn create(config: &Config, provider_name: &str) -> Result<Arc<dyn Provider>, String> {
-    let provider_config = config
-        .provider(provider_name)
-        .ok_or_else(|| format!("unknown provider `{provider_name}`"))?
-        .clone();
+pub fn create(config: &Config, name: &str) -> Result<Arc<dyn Provider>, String> {
+    let provider_config = config.resolve_model(name)?;
     let key = key_for(&provider_config.name).unwrap_or_default();
     if key.is_empty() && !is_local(&provider_config.base_url) {
         return Err(format!(
@@ -119,6 +116,13 @@ pub fn create(config: &Config, provider_name: &str) -> Result<Arc<dyn Provider>,
         config: provider_config,
         key,
     }))
+}
+
+pub fn create_profile(config: &Config, profile_name: &str) -> Result<Arc<dyn Provider>, String> {
+    if config.profile(profile_name).is_none() {
+        return Err(format!("unknown profile `{profile_name}`"));
+    }
+    create(config, profile_name)
 }
 
 fn is_local(base_url: &str) -> bool {
@@ -806,6 +810,33 @@ pub mod tests {
         assert!(captured.contains("anthropic-version: 2023-06-01"));
         assert!(captured.contains("\"input_schema\""));
         assert!(captured.contains("\"system\":\"be brief\""));
+    }
+
+    #[test]
+    fn profile_uses_the_provider_endpoint_with_the_profile_model() {
+        let mut config = Config::default();
+        config.providers.push(ProviderConfig {
+            name: "local".to_owned(),
+            kind: ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "base-model".to_owned(),
+            context_window: None,
+        });
+        config.profiles.insert(
+            "smol".to_owned(),
+            crate::config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: None,
+            },
+        );
+        let provider = create(&config, "smol").unwrap();
+        assert_eq!(provider.name(), "local");
+        assert_eq!(provider.model(), "small-model");
+        let profile = create_profile(&config, "smol").unwrap();
+        assert_eq!(profile.model(), "small-model");
+        let err = create_profile(&config, "local").err().unwrap();
+        assert!(err.contains("unknown profile `local`"), "{err}");
     }
 
     #[test]

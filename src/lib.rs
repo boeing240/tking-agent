@@ -190,7 +190,9 @@ impl Agent {
         };
         let previous = std::mem::replace(&mut self.config, reloaded);
         self.permissions = PermissionEngine::new(self.config.clone());
-        if self.config.provider(&self.provider_name) != previous.provider(&self.provider_name) {
+        if self.config.resolve_model(&self.provider_name)
+            != previous.resolve_model(&self.provider_name)
+        {
             match provider::create(&self.config, &self.provider_name) {
                 Ok(provider) => self.provider = provider,
                 Err(err) => tui.print_line(&format!("provider reload failed: {err}")),
@@ -214,10 +216,36 @@ impl Agent {
         let provider = provider::create(&self.config, name)?;
         self.provider = provider;
         self.provider_name = name.to_owned();
+        self.config.default_provider = name.to_owned();
         Ok(())
     }
 
-    fn task_provider(&self, name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
+    fn persist_default_selection(&mut self) -> Result<(), String> {
+        config::save_default_selection(&self.config_path, &self.config)?;
+        self.config_stamp = config::stamp(&self.config_path);
+        Ok(())
+    }
+
+    fn switch_model(&mut self, name: &str, tui: &mut Tui) {
+        match self.switch_provider(name) {
+            Ok(()) => {
+                tui.print_line(&format!("model: {} ({})", name, self.provider.model()));
+                if let Err(err) = self.persist_default_selection() {
+                    tui.print_line(&format!("warning: default model not saved: {err}"));
+                }
+            }
+            Err(err) => tui.print_line(&format!("error: {err}")),
+        }
+    }
+
+    fn task_provider(
+        &self,
+        name: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Arc<dyn Provider>, String> {
+        if let Some(profile) = profile {
+            return provider::create_profile(&self.config, profile);
+        }
         match name {
             Some(name) if name != self.provider_name => provider::create(&self.config, name),
             _ => Ok(Arc::clone(&self.provider)),
@@ -454,6 +482,9 @@ impl Agent {
             .iter()
             .map(|provider| provider.name.clone())
             .collect();
+        let mut profiles: Vec<String> = self.config.profiles.keys().cloned().collect();
+        profiles.sort();
+        tui.profiles = profiles;
     }
 
     pub fn refresh_sessions(&self, tui: &mut Tui) {
@@ -484,54 +515,22 @@ impl Agent {
         };
         match command {
             SlashCommand::Model(None) => {
-                let names: Vec<String> = self
-                    .config
-                    .providers
-                    .iter()
-                    .map(|provider| provider.name.clone())
-                    .collect();
-                if names.is_empty() {
+                let entries = self.model_choices();
+                if entries.is_empty() {
                     tui.print_line("no providers configured");
                 } else {
-                    let options: Vec<String> = self
-                        .config
-                        .providers
-                        .iter()
-                        .map(|provider| {
-                            let marker = if provider.name == self.provider_name {
-                                "* "
-                            } else {
-                                "  "
-                            };
-                            let kind = match provider.kind {
-                                crate::config::ProviderKind::Openai => "openai",
-                                crate::config::ProviderKind::Anthropic => "anthropic",
-                            };
-                            format!(
-                                "{marker}{} ({kind}) {} · {}",
-                                provider.name, provider.model, provider.base_url
-                            )
-                        })
-                        .collect();
-                    match self.choose(tui, "Model", "Choose a provider", &options) {
-                        Some(index) => match self.switch_provider(&names[index]) {
-                            Ok(()) => tui.print_line(&format!(
-                                "provider: {} ({})",
-                                names[index],
-                                self.provider.model()
-                            )),
-                            Err(err) => tui.print_line(&format!("error: {err}")),
-                        },
-                        None => tui.print_line("provider unchanged"),
+                    let options: Vec<String> =
+                        entries.iter().map(|(_, label)| label.clone()).collect();
+                    match self.choose(tui, "Model", "Choose a provider or profile", &options) {
+                        Some(index) => {
+                            let name = entries[index].0.clone();
+                            self.switch_model(&name, tui);
+                        }
+                        None => tui.print_line("model unchanged"),
                     }
                 }
             }
-            SlashCommand::Model(Some(name)) => match self.switch_provider(&name) {
-                Ok(()) => {
-                    tui.print_line(&format!("provider: {} ({})", name, self.provider.model()))
-                }
-                Err(err) => tui.print_line(&format!("error: {err}")),
-            },
+            SlashCommand::Model(Some(name)) => self.switch_model(&name, tui),
             SlashCommand::Clear => match self.new_session() {
                 Ok(()) => tui.print_line(&format!("new session {}", self.session.id())),
                 Err(err) => tui.print_line(&format!("error: {err}")),
@@ -921,7 +920,9 @@ impl Agent {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                         match task_args(&args) {
-                            Ok(task) => match self.task_provider(task.provider.as_deref()) {
+                            Ok(task) => match self
+                                .task_provider(task.provider.as_deref(), task.profile.as_deref())
+                            {
                                 Ok(provider) => {
                                     let prepared = if task.isolate {
                                         worktree::Worktree::create_with(&self.root, task.merge).map(
@@ -1311,10 +1312,68 @@ impl Agent {
 
     fn context_window(&self) -> u64 {
         self.config
-            .provider(&self.provider_name)
+            .resolve_model(&self.provider_name)
+            .ok()
             .and_then(|provider| provider.context_window)
             .map(u64::from)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    }
+
+    fn compact_provider(&self) -> Arc<dyn Provider> {
+        let configured = self
+            .config
+            .compact_profile
+            .as_deref()
+            .filter(|name| self.config.profile(name).is_some())
+            .or_else(|| self.config.profile("smol").map(|_| "smol"));
+        match configured {
+            Some(name) if name != self.provider_name => {
+                provider::create(&self.config, name).unwrap_or_else(|_| Arc::clone(&self.provider))
+            }
+            _ => Arc::clone(&self.provider),
+        }
+    }
+
+    fn model_choices(&self) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        let mut profiles: Vec<&String> = self.config.profiles.keys().collect();
+        profiles.sort();
+        for name in profiles {
+            let profile = &self.config.profiles[name];
+            let marker = if name == &self.provider_name {
+                "* "
+            } else {
+                "  "
+            };
+            let model = self
+                .config
+                .resolve_model(name)
+                .map(|provider| provider.model)
+                .unwrap_or_else(|_| "?".to_owned());
+            entries.push((
+                name.clone(),
+                format!("{marker}{name} → {}/{}", profile.provider, model),
+            ));
+        }
+        for provider in &self.config.providers {
+            let marker = if provider.name == self.provider_name {
+                "* "
+            } else {
+                "  "
+            };
+            let kind = match provider.kind {
+                crate::config::ProviderKind::Openai => "openai",
+                crate::config::ProviderKind::Anthropic => "anthropic",
+            };
+            entries.push((
+                provider.name.clone(),
+                format!(
+                    "{marker}{} ({kind}) {} · {}",
+                    provider.name, provider.model, provider.base_url
+                ),
+            ));
+        }
+        entries
     }
 
     pub fn drain_background_events(&mut self, tui: &mut Tui) -> Result<bool, String> {
@@ -1405,19 +1464,19 @@ impl Agent {
     }
 
     fn summarize_with_model(&mut self, messages: &[Message], tui: &mut Tui) -> SummaryOutcome {
+        let provider = self.compact_provider();
         let mut input = Vec::with_capacity(messages.len() + 1);
         input.push(Message::system(
             "You summarize earlier conversation for an ongoing coding session. Keep file paths, decisions, commands, errors and open tasks. Reply with a concise summary only.",
         ));
         input.extend(messages.iter().cloned());
         let request = Request {
-            model: self.provider.model().to_owned(),
+            model: provider.model().to_owned(),
             messages: input,
             tools: Vec::new(),
             max_tokens: self.config.max_tokens,
         };
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, String>>();
-        let provider = Arc::clone(&self.provider);
         let request_clone = request.clone();
         let handle = thread::spawn(move || {
             let result = provider.stream(&request_clone, &mut |event| {
@@ -1734,6 +1793,7 @@ pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
 struct TaskArgs {
     prompt: String,
     provider: Option<String>,
+    profile: Option<String>,
     max_steps: usize,
     background: bool,
     isolate: bool,
@@ -1757,6 +1817,17 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
         }
         Some(_) => return Err("`provider` must be a string".to_owned()),
     };
+    let profile = match args.get("profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        }
+        Some(_) => return Err("`profile` must be a string".to_owned()),
+    };
+    if provider.is_some() && profile.is_some() {
+        return Err("`profile` cannot be combined with `provider`".to_owned());
+    }
     let max_steps = match args.get("max_steps") {
         None | Some(Value::Null) => subagent::DEFAULT_STEPS,
         Some(value) => value
@@ -1786,6 +1857,7 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
     Ok(TaskArgs {
         prompt,
         provider,
+        profile,
         max_steps,
         background,
         isolate,
@@ -2710,6 +2782,7 @@ mod tests {
         let task = task_args(&json!({"prompt": "do it"})).unwrap();
         assert_eq!(task.prompt, "do it");
         assert_eq!(task.provider, None);
+        assert_eq!(task.profile, None);
         assert_eq!(task.max_steps, 8);
         assert!(!task.background);
         assert!(!task.isolate);
@@ -2721,6 +2794,19 @@ mod tests {
         assert_eq!(task.provider.as_deref(), Some("other"));
         assert_eq!(task.max_steps, 3);
         assert!(task.background);
+        let task = task_args(&json!({"prompt": "do it", "profile": " smol "})).unwrap();
+        assert_eq!(task.profile.as_deref(), Some("smol"));
+        assert_eq!(task.provider, None);
+        assert!(
+            task_args(&json!({"prompt": "x", "provider": "a", "profile": "b"}))
+                .unwrap_err()
+                .contains("`profile` cannot be combined with `provider`")
+        );
+        assert!(
+            task_args(&json!({"prompt": "x", "profile": 3}))
+                .unwrap_err()
+                .contains("`profile` must be a string")
+        );
         let task = task_args(&json!({"prompt": "do it", "isolate": true})).unwrap();
         assert!(task.isolate);
         assert!(!task.background);
@@ -2789,18 +2875,31 @@ mod tests {
             context_window: None,
         });
         assert!(Arc::ptr_eq(
-            &agent.task_provider(None).unwrap(),
+            &agent.task_provider(None, None).unwrap(),
             &agent.provider
         ));
         assert!(Arc::ptr_eq(
-            &agent.task_provider(Some("local")).unwrap(),
+            &agent.task_provider(Some("local"), None).unwrap(),
             &agent.provider
         ));
-        let other = agent.task_provider(Some("other")).unwrap();
+        let other = agent.task_provider(Some("other"), None).unwrap();
         assert_eq!(other.name(), "other");
         assert_eq!(other.model(), "other-model");
-        let err = agent.task_provider(Some("nope")).err().unwrap();
-        assert!(err.contains("unknown provider `nope`"), "{err}");
+        let err = agent.task_provider(Some("nope"), None).err().unwrap();
+        assert!(err.contains("unknown provider or profile `nope`"), "{err}");
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "other".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: None,
+            },
+        );
+        let smol = agent.task_provider(None, Some("smol")).unwrap();
+        assert_eq!(smol.name(), "other");
+        assert_eq!(smol.model(), "small-model");
+        let err = agent.task_provider(None, Some("nope")).err().unwrap();
+        assert!(err.contains("unknown profile `nope`"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2846,10 +2945,268 @@ mod tests {
         let outcomes = agent.run_calls(&[unknown], &mut tui);
         assert!(outcomes[0].0.is_error);
         assert!(
-            outcomes[0].0.content.contains("unknown provider `nope`"),
+            outcomes[0]
+                .0
+                .content
+                .contains("unknown provider or profile `nope`"),
             "{}",
             outcomes[0].0.content
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_call_uses_a_profile_and_rejects_combined_provider() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-task-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let server = crate::provider::tests::serve_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from smol\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: format!("http://127.0.0.1:{}", server.port),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "other".to_owned(),
+                model: Some("smol-model".to_owned()),
+                context_window: None,
+            },
+        );
+        agent
+            .config
+            .permissions
+            .insert("task".to_owned(), Policy::Allow);
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let call = ToolCall {
+            id: "t1".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "profile": "smol", "max_steps": 2}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[call], &mut tui);
+        assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        assert_eq!(outcomes[0].0.content, "from smol");
+        let captured = server.captured.lock().unwrap().clone();
+        assert!(captured.contains("\"model\":\"smol-model\""), "{captured}");
+
+        let unknown = ToolCall {
+            id: "t2".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "profile": "nope"}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[unknown], &mut tui);
+        assert!(outcomes[0].0.is_error);
+        assert!(
+            outcomes[0].0.content.contains("unknown profile `nope`"),
+            "{}",
+            outcomes[0].0.content
+        );
+
+        let combined = ToolCall {
+            id: "t3".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "provider": "local", "profile": "smol"})
+                .to_string(),
+        };
+        let outcomes = agent.run_calls(&[combined], &mut tui);
+        assert!(outcomes[0].0.is_error);
+        assert!(
+            outcomes[0]
+                .0
+                .content
+                .contains("`profile` cannot be combined with `provider`"),
+            "{}",
+            outcomes[0].0.content
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_command_switches_to_profile_and_saves_the_default() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-model-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: Some(8000),
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{ "default_provider": "local", "custom": 1 }"#,
+        )
+        .unwrap();
+        agent.config_stamp = config::stamp(&config_path);
+        let mut tui = Tui::new();
+        assert!(agent.handle_slash("/model smol", &mut tui));
+        assert_eq!(agent.provider_name, "smol");
+        assert_eq!(agent.provider.model(), "small-model");
+        assert_eq!(agent.config.default_provider, "smol");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["default_provider"], "smol");
+        assert_eq!(saved["custom"], 1);
+        assert!(!agent.reload_if_changed(&mut tui));
+
+        assert!(agent.handle_slash("/model local", &mut tui));
+        assert_eq!(agent.provider_name, "local");
+        assert_eq!(agent.provider.model(), "local-model");
+        assert_eq!(
+            Config::load(&config_path).unwrap().default_provider,
+            "local"
+        );
+
+        assert!(agent.handle_slash("/model nope", &mut tui));
+        assert_eq!(agent.provider_name, "local");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_choices_list_profiles_and_providers_with_the_active_marker() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-model-choices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: None,
+            },
+        );
+        agent.config.profiles.insert(
+            "default".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: None,
+                context_window: None,
+            },
+        );
+        agent.provider_name = "smol".to_owned();
+        let entries = agent.model_choices();
+        let labels: Vec<&str> = entries.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(labels[0], "  default → local/local-model");
+        assert_eq!(labels[1], "* smol → local/small-model");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("  local (openai) local-model ·")),
+            "{labels:?}"
+        );
+        assert_eq!(entries[0].0, "default");
+        assert_eq!(entries[1].0, "smol");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compaction_uses_the_configured_or_smol_profile() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-compact-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        assert_eq!(agent.compact_provider().model(), "local-model");
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: None,
+            },
+        );
+        assert_eq!(agent.compact_provider().model(), "small-model");
+        agent.config.profiles.insert(
+            "slow".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("slow-model".to_owned()),
+                context_window: None,
+            },
+        );
+        agent.config.compact_profile = Some("slow".to_owned());
+        assert_eq!(agent.compact_provider().model(), "slow-model");
+        agent.config.compact_profile = Some("missing".to_owned());
+        assert_eq!(agent.compact_provider().model(), "small-model");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_recreates_the_provider_when_the_active_profile_changes() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-profile-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.providers.push(config::ProviderConfig {
+            name: "local".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "local-model".to_owned(),
+            context_window: None,
+        });
+        config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "local".to_owned(),
+                model: Some("small-model".to_owned()),
+                context_window: Some(8000),
+            },
+        );
+        config.default_provider = "smol".to_owned();
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+        let provider = provider::create(&config, "smol").unwrap();
+        let session = Session::new(&root).unwrap();
+        let mut agent = Agent {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            config_stamp: config::stamp(&config_path),
+            provider_name: "smol".to_owned(),
+            provider,
+            root: root.clone(),
+            session,
+            messages: Vec::new(),
+            bridge: None,
+            permissions: PermissionEngine::new(config.clone()),
+            mcp: McpManager::new(Vec::new()),
+            lsp: LspManager::new(Vec::new()),
+            todos: Vec::new(),
+            background: BackgroundTasks::default(),
+            shell: PersistentShell::new(root.clone()),
+            usage: Usage::default(),
+            plan_mode: false,
+            context: Value::Null,
+            selection: None,
+            quit_requested: false,
+            session_allow: HashSet::new(),
+        };
+        assert_eq!(agent.provider.model(), "small-model");
+        assert_eq!(agent.context_window(), 8000);
+        config.profiles.get_mut("smol").unwrap().model = Some("next-model".to_owned());
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+        let mut tui = Tui::new();
+        assert!(agent.reload_if_changed(&mut tui));
+        assert_eq!(agent.provider.model(), "next-model");
+        assert_eq!(agent.context_window(), 8000);
         let _ = std::fs::remove_dir_all(&root);
     }
 

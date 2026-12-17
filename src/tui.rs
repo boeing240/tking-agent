@@ -270,6 +270,7 @@ pub struct Tui {
     pub input_hint: Option<String>,
     pub cursor: usize,
     pub providers: Vec<String>,
+    pub profiles: Vec<String>,
     pub sessions: Vec<(String, String)>,
     history: Vec<String>,
     history_path: PathBuf,
@@ -306,6 +307,7 @@ impl Tui {
             input_hint: None,
             cursor: 0,
             providers: Vec::new(),
+            profiles: Vec::new(),
             sessions: Vec::new(),
             history: Vec::new(),
             history_path: config::home().join("history"),
@@ -1066,16 +1068,29 @@ impl Tui {
             return None;
         }
         let items: Vec<CompletionItem> = match command.as_str() {
-            "model" => self
-                .providers
-                .iter()
-                .filter(|provider| provider.starts_with(&argument))
-                .map(|provider| CompletionItem {
-                    label: provider.clone(),
-                    detail: "provider".to_owned(),
-                    insert: provider.clone(),
-                })
-                .collect(),
+            "model" => {
+                let mut items: Vec<CompletionItem> = self
+                    .profiles
+                    .iter()
+                    .filter(|profile| profile.starts_with(&argument))
+                    .map(|profile| CompletionItem {
+                        label: profile.clone(),
+                        detail: "profile".to_owned(),
+                        insert: profile.clone(),
+                    })
+                    .collect();
+                items.extend(
+                    self.providers
+                        .iter()
+                        .filter(|provider| provider.starts_with(&argument))
+                        .map(|provider| CompletionItem {
+                            label: provider.clone(),
+                            detail: "provider".to_owned(),
+                            insert: provider.clone(),
+                        }),
+                );
+                items
+            }
             "resume" | "fork" => self
                 .sessions
                 .iter()
@@ -1857,6 +1872,24 @@ mod tests {
         assert_eq!(tui.input, "/mod");
         tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(tui.input, "");
+    }
+
+    #[test]
+    fn completion_lists_profiles_before_providers_for_model() {
+        let mut tui = Tui::new();
+        tui.profiles = vec!["smol".to_owned()];
+        tui.providers = vec!["openai".to_owned()];
+        type_text(&mut tui, "/model ");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.items[0].label, "smol");
+        assert_eq!(state.items[0].detail, "profile");
+        assert_eq!(state.items[1].label, "openai");
+        assert_eq!(state.items[1].detail, "provider");
+        type_text(&mut tui, "s");
+        let state = tui.completion().unwrap();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "smol");
     }
 
     #[test]

@@ -26,6 +26,15 @@ pub struct ProviderConfig {
     pub context_window: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileConfig {
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
@@ -64,8 +73,12 @@ pub struct CostEntry {
 pub struct Config {
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub profiles: HashMap<String, ProfileConfig>,
     #[serde(default = "default_provider_name")]
     pub default_provider: String,
+    #[serde(default)]
+    pub compact_profile: Option<String>,
     #[serde(default)]
     pub permissions: HashMap<String, Policy>,
     #[serde(default)]
@@ -111,7 +124,9 @@ impl Default for Config {
                     context_window: None,
                 },
             ],
+            profiles: HashMap::new(),
             default_provider: default_provider_name(),
+            compact_profile: None,
             permissions: HashMap::new(),
             mcp_servers: Vec::new(),
             lsp_servers: Vec::new(),
@@ -160,6 +175,42 @@ impl Config {
 
     pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
         self.providers.iter().find(|item| item.name == name)
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&ProfileConfig> {
+        self.profiles.get(name)
+    }
+
+    /// Resolves a selection name to a provider config. A profile name wins
+    /// over a provider with the same name; the profile's model and context
+    /// window override the provider entry.
+    pub fn resolve_model(&self, name: &str) -> Result<ProviderConfig, String> {
+        if let Some(profile) = self.profiles.get(name) {
+            let mut provider = self
+                .provider(&profile.provider)
+                .ok_or_else(|| {
+                    format!(
+                        "profile `{name}` refers to unknown provider `{}`",
+                        profile.provider
+                    )
+                })?
+                .clone();
+            if let Some(model) = profile
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                provider.model = model.to_owned();
+            }
+            if profile.context_window.is_some() {
+                provider.context_window = profile.context_window;
+            }
+            return Ok(provider);
+        }
+        self.provider(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown provider or profile `{name}`"))
     }
 
     pub fn policy(&self, tool: &str) -> Policy {
@@ -213,6 +264,36 @@ pub fn home() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     home().join("config.json")
+}
+
+/// Writes the default selection into the config file: an existing file
+/// keeps every other key as it is; a missing file gets the full config so
+/// the default providers are not lost.
+pub fn save_default_selection(path: &Path, config: &Config) -> Result<(), String> {
+    let text = if path.exists() {
+        let current = fs::read_to_string(path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let mut value = serde_json::from_str::<serde_json::Value>(&current)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| format!("{}: expected a JSON object", path.display()))?;
+        object.insert(
+            "default_provider".to_owned(),
+            serde_json::Value::String(config.default_provider.clone()),
+        );
+        serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?
+    } else {
+        serde_json::to_string_pretty(config).map_err(|err| err.to_string())?
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, format!("{text}\n"))
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
 pub fn project_hash(root: &Path) -> String {
@@ -391,9 +472,94 @@ mod tests {
     }
 
     #[test]
+    fn profiles_resolve_provider_model_and_context_window() {
+        let config: Config = serde_json::from_str(
+            r#"{
+                "providers": [
+                    { "name": "local", "kind": "openai", "base_url": "http://127.0.0.1:1", "model": "base-model", "context_window": 32000 }
+                ],
+                "profiles": {
+                    "smol": { "provider": "local", "model": "small-model", "context_window": 8000 },
+                    "default": { "provider": "local" },
+                    "broken": { "provider": "missing" }
+                },
+                "compact_profile": "smol"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.compact_profile.as_deref(), Some("smol"));
+        let smol = config.resolve_model("smol").unwrap();
+        assert_eq!(smol.name, "local");
+        assert_eq!(smol.model, "small-model");
+        assert_eq!(smol.context_window, Some(8000));
+        let default = config.resolve_model("default").unwrap();
+        assert_eq!(default.model, "base-model");
+        assert_eq!(default.context_window, Some(32000));
+        let plain = config.resolve_model("local").unwrap();
+        assert_eq!(plain.model, "base-model");
+        assert!(
+            config
+                .resolve_model("nope")
+                .unwrap_err()
+                .contains("unknown provider or profile `nope`")
+        );
+        assert!(
+            config
+                .resolve_model("broken")
+                .unwrap_err()
+                .contains("profile `broken` refers to unknown provider `missing`")
+        );
+    }
+
+    #[test]
+    fn save_default_selection_keeps_other_keys_and_creates_the_file() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-config-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+        fs::write(
+            &path,
+            r#"{ "default_provider": "openai", "custom_key": { "keep": true } }"#,
+        )
+        .unwrap();
+        let config = Config {
+            default_provider: "smol".to_owned(),
+            ..Config::default()
+        };
+        save_default_selection(&path, &config).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["default_provider"], "smol");
+        assert_eq!(saved["custom_key"]["keep"], true);
+        assert_eq!(Config::load(&path).unwrap().default_provider, "smol");
+
+        let fresh = root.join("nested").join("config.json");
+        let config = Config {
+            default_provider: "openai".to_owned(),
+            ..Config::default()
+        };
+        save_default_selection(&fresh, &config).unwrap();
+        let loaded = Config::load(&fresh).unwrap();
+        assert_eq!(loaded.default_provider, "openai");
+        assert!(loaded.provider("openai").is_some());
+        assert!(loaded.provider("anthropic").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn config_round_trips_json() {
         let mut config = Config::default();
         config.permissions.insert("write".to_owned(), Policy::Allow);
+        config.profiles.insert(
+            "smol".to_owned(),
+            ProfileConfig {
+                provider: "openai".to_owned(),
+                model: Some("gpt-4o-mini".to_owned()),
+                context_window: Some(8000),
+            },
+        );
+        config.compact_profile = Some("smol".to_owned());
         config.mcp_servers.push(McpServerConfig {
             name: "demo".to_owned(),
             command: "node".to_owned(),

@@ -29,7 +29,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "model",
         args: "[name]",
-        description: "list or switch provider",
+        description: "list or switch provider or profile",
         group: "Session",
     },
     CommandInfo {

@@ -1469,13 +1469,14 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task".to_owned(),
-            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider and max_steps limits tool steps (default 8, max 32); background=true returns a task id instead of waiting; isolate=true runs in a temporary git worktree on branch tking-agent/<id>; merge=true (with isolate) merges that branch into the main working tree after a successful run when the main tree is still clean and HEAD has not moved.".to_owned(),
+            description: "Delegate a self-contained task to a subagent with its own context and tools; returns its final answer. Optional provider picks a configured provider, profile picks a configured model profile, and max_steps limits tool steps (default 8, max 32); background=true returns a task id instead of waiting; isolate=true runs in a temporary git worktree on branch tking-agent/<id>; merge=true (with isolate) merges that branch into the main working tree after a successful run when the main tree is still clean and HEAD has not moved.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
                     "description": {"type": "string"},
                     "provider": {"type": "string", "description": "Provider name from config; defaults to the current provider."},
+                    "profile": {"type": "string", "description": "Model profile name from config profiles; cannot be combined with provider."},
                     "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum tool steps for the subagent (default 8, max 32)."},
                     "background": {"type": "boolean", "description": "Run the subagent in the background; returns a task id."},
                     "isolate": {"type": "boolean", "description": "Run the subagent in a temporary git worktree on branch tking-agent/<id>; requires a git repository."},

@@ -47,6 +47,12 @@ agent --version
     { "name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "context_window": 32000 },
     { "name": "anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-3-5-sonnet-latest" }
   ],
+  "profiles": {
+    "smol": { "provider": "openai", "model": "gpt-4o-mini" },
+    "default": { "provider": "anthropic", "model": "claude-3-5-sonnet-latest" },
+    "slow": { "provider": "anthropic", "model": "claude-opus-4", "context_window": 200000 }
+  },
+  "compact_profile": "smol",
   "permissions": { "shell": "ask", "write": "allow", "mcp__srv__tool": "deny" },
   "mcp_servers": [],
   "lsp_servers": [],
@@ -59,11 +65,13 @@ agent --version
 ```
 
 - `providers[].context_window` — token window used for compaction (default `32000`).
+- `profiles` — named model profiles `{ provider, model?, context_window? }`: the provider supplies the endpoint and key, `model` overrides the provider's model and `context_window` overrides its window. `default_provider` may name a profile or a provider (a profile wins when names collide), so `/model <profile>` keeps working across restarts. `task` takes `profile` to run a subagent with one.
+- `compact_profile` — profile used to summarize old messages during compaction; defaults to the `smol` profile when it exists, otherwise the current model.
 - `compact_at` — fraction of the window that triggers model compaction (default `0.75`). Older messages are summarized by the model into a `Summary of earlier conversation: ...` system entry; a failed summarization falls back to local truncation.
 - `shell_timeout_ms` — timeout for one persistent shell command (default `30000`).
 - `allow_local` — allow `webfetch` to reach localhost and private network addresses (default `false`).
 
-The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
+The config is reloaded at the start of every turn when the file changes: permissions, costs, `max_tokens`, providers, profiles and MCP/LSP server lists are applied without restarting. A broken JSON prints a warning and keeps the previous config.
 
 API keys live in Windows Credential Manager (`tking-agent:<provider>`). `TKING_AGENT_KEY_<PROVIDER>` works as an environment override. Local endpoints (`127.0.0.1`, `localhost`) work without a key. `TKING_AGENT_DEBUG=<path>` appends startup diagnostics to a file.
 
@@ -81,7 +89,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 - Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: phase · current · bg N · agents N`; the right side shrinks on narrow terminals.
 - During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
 - Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists.
-- `/model` and `/resume` without an argument open a chooser; `/resume <query>` searches session ids and message text and highlights the match in the chooser; `/fork [id]` branches the current (or named) session into a new one and switches to it; `/open <path>` opens a folder (or a file's folder) in a new tking pane, `/panes` lists tking panes, `/focus <id>` focuses one, and `/type <text>` types into the linked pane; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, providers and sessions.
+- `/model` and `/resume` without an argument open a chooser; the `/model` chooser lists profiles first, then providers, and switching writes the chosen name to `default_provider` in the config file (other keys are preserved). `/resume <query>` searches session ids and message text and highlights the match in the chooser; `/fork [id]` branches the current (or named) session into a new one and switches to it; `/open <path>` opens a folder (or a file's folder) in a new tking pane, `/panes` lists tking panes, `/focus <id>` focuses one, and `/type <text>` types into the linked pane; `/help` prints a grouped table; the input has history (`%APPDATA%\tking-agent\history`, last 200 entries), word/line editing, and `/`-completion for commands, profiles, providers and sessions.
 - Plan mode ends with an `Accept plan` / `Edit plan` / `Cancel` chooser.
 - A turn longer than 15 seconds sends a `Turn finished` notification when the bridge grants `notify`.
 
@@ -89,7 +97,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 `read`, `write`, `edit`, `glob`, `grep`, `shell` (persistent captured shell, visible in the linked pane, or background), `todo`, `task` (parallel or background subagents), `task_output`, `task_send`, `task_cancel`, `skill`, `memory`, `ask_user`, `bash_output`, `bash_kill`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `webfetch`, `mcp_list_resources`, `mcp_read_resource`, plus `mcp__<server>__<tool>` for configured MCP servers.
 
-`task { prompt, description?, provider?, max_steps?, background?, isolate?, merge? }` runs subagents in parallel with their own context; `provider` selects a configured provider (default: the current one), `max_steps` limits tool steps (default 8, max 32), and `background: true` returns a task id instead of waiting. `isolate: true` runs the subagent in a temporary git worktree under `%LOCALAPPDATA%\tking-agent\worktrees\<id>` on branch `tking-agent/<id>` (requires a git repository; the subagent works from the repository root even if the agent started in a subdirectory): on success the changes are committed to that branch, the worktree is removed, and the result includes `git diff --stat` and the branch name for a manual `git merge`; on error or cancel the worktree and the branch are removed. `merge: true` (requires `isolate: true`) also merges that branch into the main working tree after a successful run, but only if the main tree was clean at start and is still clean with the same `HEAD`; on conflict or error the merge is aborted, the branch is kept and the result reports it with `git diff --stat`; after a successful merge the branch is deleted. A background isolated subagent re-attaches its branch on `task_send` and keeps the branch once a turn succeeded; with `merge: true` a successful merge deletes the branch and the next `task_send` starts a fresh worktree from the new `HEAD`. Background subagents report completion back into the turn and accept follow-ups: `task_output { task_id }` shows status (`running`/`done`/`failed: ...`/`cancelled`) and output tail, `task_send { task_id, message }` continues a finished, failed or running subagent, `task_cancel { task_id }` stops it. A finished subagent stays parked for follow-ups until `task_cancel` or shutdown.
+`task { prompt, description?, provider?, profile?, max_steps?, background?, isolate?, merge? }` runs subagents in parallel with their own context; `provider` selects a configured provider, `profile` selects a configured model profile (mutually exclusive with `provider`; default: the current model), `max_steps` limits tool steps (default 8, max 32), and `background: true` returns a task id instead of waiting. `isolate: true` runs the subagent in a temporary git worktree under `%LOCALAPPDATA%\tking-agent\worktrees\<id>` on branch `tking-agent/<id>` (requires a git repository; the subagent works from the repository root even if the agent started in a subdirectory): on success the changes are committed to that branch, the worktree is removed, and the result includes `git diff --stat` and the branch name for a manual `git merge`; on error or cancel the worktree and the branch are removed. `merge: true` (requires `isolate: true`) also merges that branch into the main working tree after a successful run, but only if the main tree was clean at start and is still clean with the same `HEAD`; on conflict or error the merge is aborted, the branch is kept and the result reports it with `git diff --stat`; after a successful merge the branch is deleted. A background isolated subagent re-attaches its branch on `task_send` and keeps the branch once a turn succeeded; with `merge: true` a successful merge deletes the branch and the next `task_send` starts a fresh worktree from the new `HEAD`. Background subagents report completion back into the turn and accept follow-ups: `task_output { task_id }` shows status (`running`/`done`/`failed: ...`/`cancelled`) and output tail, `task_send { task_id, message }` continues a finished, failed or running subagent, `task_cancel { task_id }` stops it. A finished subagent stays parked for follow-ups until `task_cancel` or shutdown.
 
 `ask_user { question, options?, allow_free_text? }` asks the user: with `options` it opens a chooser (plus `Other…` when free text is allowed), without options it reads a line of text.
 
@@ -103,7 +111,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## Slash commands
 
-`/model [provider]`, `/clear`, `/resume [query]`, `/fork [id]`, `/attach`, `/open <path>`, `/panes`, `/focus <id>`, `/type <text>`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
+`/model [provider|profile]`, `/clear`, `/resume [query]`, `/fork [id]`, `/attach`, `/open <path>`, `/panes`, `/focus <id>`, `/type <text>`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
 
 Sessions are stored as JSONL under `%APPDATA%\tking-agent\sessions\<project-hash>\`. Memory notes and skills live in `%APPDATA%\tking-agent\memory\` and `%APPDATA%\tking-agent\skills\<name>\SKILL.md`.
 
