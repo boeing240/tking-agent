@@ -42,7 +42,7 @@ use crate::slash::SlashCommand;
 use crate::tools::{
     BackgroundTasks, PersistentShell, TodoItem, TodoStatus, ToolContext, ToolOutcome,
 };
-use crate::tui::{InputAction, Tui};
+use crate::tui::{InputAction, PickerItem, Tui};
 use crate::usage::{Usage, estimate_tokens};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_000;
@@ -667,6 +667,37 @@ impl Agent {
                         ) {
                             Some(index) => {
                                 let id = shown[index].info.id.clone();
+                                self.resume_session(&id, tui);
+                            }
+                            None => tui.print_line("no session loaded"),
+                        }
+                    }
+                }
+            }
+            SlashCommand::Sessions(query) => {
+                let list = display_sessions(&self.root);
+                if list.is_empty() {
+                    tui.print_line("no sessions");
+                } else {
+                    let items = session_picker_items(&list);
+                    let query = query.unwrap_or_default();
+                    if !tui.is_interactive() {
+                        let matched = tui::filter_picker(&items, &query);
+                        if matched.is_empty() {
+                            tui.print_line(&format!("no sessions match `{}`", query.trim()));
+                        } else {
+                            let text = matched
+                                .iter()
+                                .map(|&index| items[index].label.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            tui.print_line(&text);
+                        }
+                    } else {
+                        let message = "type to filter · ↑/↓ select · Enter load · Esc cancel";
+                        match tui.pick_filtered("Sessions", message, &items, &query) {
+                            Some(index) => {
+                                let id = list[index].id.clone();
                                 self.resume_session(&id, tui);
                             }
                             None => tui.print_line("no session loaded"),
@@ -2451,6 +2482,18 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
+fn session_picker_items(list: &[SessionInfo]) -> Vec<PickerItem> {
+    list.iter()
+        .map(|info| {
+            let label = session_option(info, 60);
+            PickerItem {
+                filter: label.clone(),
+                label,
+            }
+        })
+        .collect()
+}
+
 /// Sessions in display order: pinned first, then most recently updated.
 fn display_sessions(root: &Path) -> Vec<SessionInfo> {
     let mut list = Session::list(root);
@@ -2460,12 +2503,24 @@ fn display_sessions(root: &Path) -> Vec<SessionInfo> {
 
 fn session_option(info: &SessionInfo, title_chars: usize) -> String {
     let pin = if info.pinned { "★ " } else { "" };
+    let title = info.display_title();
+    let explicit = info
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|title| !title.is_empty());
+    let preview = info.preview.trim();
+    let extra = if explicit && !preview.is_empty() && preview != title {
+        format!(" · {}", truncate_chars(preview, 40))
+    } else {
+        String::new()
+    };
     format!(
-        "{pin}{} · {} · {} messages · {}",
+        "{pin}{} · {} · {} messages · {}{extra}",
         info.id,
         session::format_time(info.updated),
         info.messages,
-        truncate_chars(info.display_title(), title_chars)
+        truncate_chars(title, title_chars)
     )
 }
 
@@ -2689,6 +2744,38 @@ mod tests {
         assert!(!Session::exists(&root, first.id()));
         assert_ne!(agent.session.id(), first.id());
         assert!(agent.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_picker_items_filter_by_id_title_and_preview() {
+        let root = std::env::temp_dir().join(format!("tking-agent-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = Session::new(&root).unwrap();
+        first.append(&Message::user("alpha session")).unwrap();
+        Session::rename(&root, first.id(), "Auth cleanup").unwrap();
+        Session::set_pinned(&root, first.id(), true).unwrap();
+        let second = Session::new(&root).unwrap();
+        second.append(&Message::user("beta session")).unwrap();
+
+        let list = display_sessions(&root);
+        assert_eq!(list[0].id, first.id());
+        let items = session_picker_items(&list);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].label.starts_with("★ "), "{}", items[0].label);
+        assert!(items[0].label.contains("Auth cleanup"));
+        assert!(
+            items[0].label.contains("alpha session"),
+            "renamed sessions still show their preview: {}",
+            items[0].label
+        );
+        assert!(items[0].filter.contains("Auth cleanup"));
+        assert_eq!(tui::filter_picker(&items, "BETA"), vec![1]);
+        assert_eq!(tui::filter_picker(&items, "auth"), vec![0]);
+        assert_eq!(tui::filter_picker(&items, "alpha"), vec![0]);
+        assert_eq!(tui::filter_picker(&items, second.id()), vec![1]);
+        assert!(tui::filter_picker(&items, "no such session").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

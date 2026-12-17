@@ -153,6 +153,147 @@ pub struct CompletionState {
     pub span: (usize, usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerItem {
+    pub label: String,
+    pub filter: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerAction {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Confirm,
+    Cancel,
+    Backspace,
+    Clear,
+    Char(char),
+    None,
+}
+
+pub fn picker_action(key: &KeyEvent) -> PickerAction {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Up => PickerAction::Up,
+        KeyCode::Down => PickerAction::Down,
+        KeyCode::PageUp => PickerAction::PageUp,
+        KeyCode::PageDown => PickerAction::PageDown,
+        KeyCode::Enter => PickerAction::Confirm,
+        KeyCode::Esc => PickerAction::Cancel,
+        KeyCode::Backspace => PickerAction::Backspace,
+        KeyCode::Char('u') | KeyCode::Char('U') if control => PickerAction::Clear,
+        KeyCode::Char('c') | KeyCode::Char('C') if control => PickerAction::Cancel,
+        KeyCode::Char(ch) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+            PickerAction::Char(ch)
+        }
+        _ => PickerAction::None,
+    }
+}
+
+pub fn filter_picker(items: &[PickerItem], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return (0..items.len()).collect();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.filter.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerOutcome {
+    Continue,
+    Selected(usize),
+    Cancelled,
+}
+
+struct PickerState<'a> {
+    title: &'a str,
+    message: &'a str,
+    items: &'a [PickerItem],
+    query: String,
+    filtered: Vec<usize>,
+    selected: usize,
+}
+
+impl<'a> PickerState<'a> {
+    fn new(title: &'a str, message: &'a str, items: &'a [PickerItem], query: &str) -> Self {
+        let query = query.trim().to_owned();
+        let filtered = filter_picker(items, &query);
+        PickerState {
+            title,
+            message,
+            items,
+            query,
+            filtered,
+            selected: 0,
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.selected = 0;
+        self.filtered = filter_picker(self.items, &self.query);
+    }
+
+    fn apply(&mut self, action: PickerAction) -> PickerOutcome {
+        match action {
+            PickerAction::Cancel => return PickerOutcome::Cancelled,
+            PickerAction::Confirm => {
+                if let Some(&index) = self.filtered.get(self.selected) {
+                    return PickerOutcome::Selected(index);
+                }
+            }
+            PickerAction::Up => {
+                if !self.filtered.is_empty() {
+                    self.selected = if self.selected == 0 {
+                        self.filtered.len() - 1
+                    } else {
+                        self.selected - 1
+                    };
+                }
+            }
+            PickerAction::Down => {
+                if !self.filtered.is_empty() {
+                    self.selected = (self.selected + 1) % self.filtered.len();
+                }
+            }
+            PickerAction::PageUp => {
+                if !self.filtered.is_empty() {
+                    self.selected = self.selected.saturating_sub(PICKER_VISIBLE);
+                }
+            }
+            PickerAction::PageDown => {
+                if !self.filtered.is_empty() {
+                    self.selected = (self.selected + PICKER_VISIBLE).min(self.filtered.len() - 1);
+                }
+            }
+            PickerAction::Backspace => {
+                if !self.query.is_empty() {
+                    self.query.pop();
+                    self.refilter();
+                }
+            }
+            PickerAction::Clear => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.refilter();
+                }
+            }
+            PickerAction::Char(ch) => {
+                self.query.push(ch);
+                self.refilter();
+            }
+            PickerAction::None => {}
+        }
+        PickerOutcome::Continue
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChooseAction {
     Up,
@@ -265,6 +406,7 @@ fn save_history(path: &Path, history: &[String]) -> Result<(), String> {
 }
 
 const COMPLETION_VISIBLE: usize = 6;
+const PICKER_VISIBLE: usize = 10;
 const PLACEHOLDER: &str = "Enter send · Shift+Enter newline · / commands";
 
 pub struct Tui {
@@ -990,6 +1132,128 @@ impl Tui {
             }
             self.clear_drawn(drawn);
             drawn = self.draw_chooser(title, message, options, selected, width, highlights);
+        };
+        self.clear_drawn(drawn);
+        if had_footer {
+            self.draw_footer();
+        }
+        result
+    }
+
+    fn picker_lines(&self, state: &PickerState, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let (title, _) = truncate_cells(state.title, width);
+        lines.push(paint(&title, self.theme.accent));
+        for line in state.message.lines() {
+            let (clipped, _) = truncate_cells(line, width);
+            lines.push(paint(&clipped, self.theme.dim));
+        }
+        let prefix = "filter: ";
+        let prefix_width: usize = prefix.chars().map(char_width).sum();
+        let (clipped_query, _) =
+            truncate_cells(&state.query, width.saturating_sub(prefix_width + 1));
+        let body = if state.query.is_empty() {
+            let (placeholder, _) =
+                truncate_cells("type to filter", width.saturating_sub(prefix_width + 1));
+            format!(
+                "{}{}",
+                paint(&placeholder, self.theme.dim),
+                paint("▏", self.theme.accent)
+            )
+        } else {
+            paint(&format!("{clipped_query}▏"), self.theme.accent)
+        };
+        lines.push(format!("{}{body}", paint(prefix, self.theme.dim)));
+        lines.push(String::new());
+        if state.filtered.is_empty() {
+            let text = if state.items.is_empty() {
+                "no sessions"
+            } else {
+                "no matches"
+            };
+            lines.push(paint(text, self.theme.dim));
+            return lines;
+        }
+        let start = if state.selected >= PICKER_VISIBLE {
+            state.selected + 1 - PICKER_VISIBLE
+        } else {
+            0
+        };
+        let end = (start + PICKER_VISIBLE).min(state.filtered.len());
+        if start > 0 {
+            lines.push(paint(&format!("  … {start} above"), self.theme.dim));
+        }
+        let needle = state.query.trim();
+        for position in start..end {
+            let item = &state.items[state.filtered[position]];
+            let is_selected = position == state.selected;
+            let marker = if is_selected { "▸ " } else { "  " };
+            let base = if is_selected { self.theme.accent } else { None };
+            let marker_width: usize = marker.chars().map(char_width).sum();
+            let (clipped, _) = truncate_cells(&item.label, width.saturating_sub(marker_width));
+            let matches = if needle.is_empty() {
+                Vec::new()
+            } else {
+                crate::find_ci_matches(&clipped, needle)
+            };
+            let styled = paint_highlighted(&clipped, base, self.theme.accent, &matches);
+            lines.push(format!("{}{styled}", paint(marker, base)));
+        }
+        if end < state.filtered.len() {
+            lines.push(paint(
+                &format!("  … {} below", state.filtered.len() - end),
+                self.theme.dim,
+            ));
+        }
+        lines
+    }
+
+    fn draw_picker(&mut self, state: &PickerState, width: usize) -> usize {
+        let lines = self.picker_lines(state, width);
+        let mut out = String::new();
+        for line in &lines {
+            out.push_str(&format!("\r{line}\x1b[K\r\n"));
+        }
+        self.write_out(&out);
+        lines.len()
+    }
+
+    /// Interactive list with a live filter: typing narrows the items, Up/Down
+    /// (and PageUp/PageDown) move, Enter returns the index into `items`, Esc
+    /// cancels. Returns `None` when `items` is empty.
+    pub fn pick_filtered(
+        &mut self,
+        title: &str,
+        message: &str,
+        items: &[PickerItem],
+        initial_query: &str,
+    ) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        let had_footer = self.footer_drawn;
+        self.clear_footer();
+        self.clear_live();
+        let width = self.terminal_width().max(1);
+        let mut state = PickerState::new(title, message, items, initial_query);
+        let mut drawn = self.draw_picker(&state, width);
+        let result = loop {
+            let key = loop {
+                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                    match event::read() {
+                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
+                        _ => {}
+                    }
+                }
+            };
+            match state.apply(picker_action(&key)) {
+                PickerOutcome::Cancelled => break None,
+                PickerOutcome::Selected(index) => break Some(index),
+                PickerOutcome::Continue => {
+                    self.clear_drawn(drawn);
+                    drawn = self.draw_picker(&state, width);
+                }
+            }
         };
         self.clear_drawn(drawn);
         if had_footer {
@@ -2049,6 +2313,185 @@ mod tests {
             selected.starts_with(&paint("▸ 1. ", tui.theme.accent)),
             "{selected}"
         );
+    }
+
+    #[test]
+    fn picker_filters_case_insensitively_and_keeps_all_on_empty_query() {
+        let items = vec![
+            PickerItem {
+                label: "123 · Auth cleanup".to_owned(),
+                filter: "123 Auth cleanup fix login".to_owned(),
+            },
+            PickerItem {
+                label: "456 · Docs".to_owned(),
+                filter: "456 Docs write readme".to_owned(),
+            },
+        ];
+        assert_eq!(filter_picker(&items, ""), vec![0, 1]);
+        assert_eq!(filter_picker(&items, "  "), vec![0, 1]);
+        assert_eq!(filter_picker(&items, "LOGIN"), vec![0]);
+        assert_eq!(filter_picker(&items, "docs"), vec![1]);
+        assert!(filter_picker(&items, "missing").is_empty());
+    }
+
+    #[test]
+    fn picker_keys_map_typing_navigation_and_cancel() {
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            PickerAction::Char('a')
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Backspace, KeyModifiers::NONE)),
+            PickerAction::Backspace
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            PickerAction::Clear
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            PickerAction::Cancel
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            PickerAction::Cancel
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            PickerAction::Confirm
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Up, KeyModifiers::NONE)),
+            PickerAction::Up
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Down, KeyModifiers::NONE)),
+            PickerAction::Down
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::PageUp, KeyModifiers::NONE)),
+            PickerAction::PageUp
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::PageDown, KeyModifiers::NONE)),
+            PickerAction::PageDown
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            PickerAction::None
+        );
+        assert_eq!(
+            picker_action(&key(KeyCode::Tab, KeyModifiers::NONE)),
+            PickerAction::None
+        );
+    }
+
+    #[test]
+    fn picker_state_moves_wraps_clamps_and_refilters() {
+        let items: Vec<PickerItem> = (0..12)
+            .map(|i| PickerItem {
+                label: format!("{i} · session {i}"),
+                filter: format!("{i} session {i}"),
+            })
+            .collect();
+        let mut state = PickerState::new("Sessions", "", &items, "");
+        assert_eq!(state.apply(PickerAction::Up), PickerOutcome::Continue);
+        assert_eq!(state.selected, 11);
+        state.apply(PickerAction::Down);
+        assert_eq!(state.selected, 0);
+        for _ in 0..11 {
+            state.apply(PickerAction::Down);
+        }
+        assert_eq!(state.selected, 11);
+        state.apply(PickerAction::PageUp);
+        assert_eq!(state.selected, 1);
+        state.apply(PickerAction::PageDown);
+        assert_eq!(state.selected, 11);
+
+        state.apply(PickerAction::Backspace);
+        assert_eq!(
+            state.selected, 11,
+            "empty backspace must not move selection"
+        );
+        state.apply(PickerAction::Clear);
+        assert_eq!(state.selected, 11, "empty clear must not move selection");
+
+        for ch in "session 1".chars() {
+            state.apply(PickerAction::Char(ch));
+        }
+        assert_eq!(state.query, "session 1");
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.filtered, vec![1, 10, 11]);
+        state.selected = 2;
+        assert_eq!(
+            state.apply(PickerAction::Confirm),
+            PickerOutcome::Selected(11)
+        );
+        state.apply(PickerAction::Backspace);
+        assert_eq!(state.query, "session ");
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.filtered.len(), 12);
+
+        state.query = "zzz".to_owned();
+        state.refilter();
+        assert!(state.filtered.is_empty());
+        assert_eq!(state.apply(PickerAction::Confirm), PickerOutcome::Continue);
+        assert_eq!(state.apply(PickerAction::Up), PickerOutcome::Continue);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.apply(PickerAction::Cancel), PickerOutcome::Cancelled);
+    }
+
+    #[test]
+    fn picker_lines_show_filter_selection_highlight_and_window() {
+        let mut tui = Tui::new();
+        tui.theme.accent = Some((0, 0, 255));
+        let items: Vec<PickerItem> = (0..15)
+            .map(|i| PickerItem {
+                label: format!("{i} · session {i}"),
+                filter: format!("{i} session {i}"),
+            })
+            .collect();
+
+        let mut state = PickerState::new("Sessions", "type to filter", &items, "");
+        let lines = tui.picker_lines(&state, 80);
+        assert!(lines.iter().any(|line| line.contains("Sessions")));
+        assert!(lines.iter().any(|line| line.contains("filter: ")));
+        let first = lines
+            .iter()
+            .find(|line| line.contains("0 · session 0"))
+            .unwrap();
+        assert!(first.starts_with(&paint("▸ ", tui.theme.accent)));
+        assert!(lines.iter().any(|line| line.contains("… 5 below")));
+        assert!(!lines.iter().any(|line| line.contains("14 · session 14")));
+
+        state.selected = 12;
+        let lines = tui.picker_lines(&state, 80);
+        assert!(lines.iter().any(|line| line.contains("… 3 above")));
+        assert!(lines.iter().any(|line| line.contains("… 2 below")));
+        let selected = lines
+            .iter()
+            .find(|line| line.contains("12 · session 12"))
+            .unwrap();
+        assert!(selected.starts_with(&paint("▸ ", tui.theme.accent)));
+
+        let mut state = PickerState::new("Sessions", "", &items, "SESSION 1");
+        assert_eq!(state.filtered, vec![1, 10, 11, 12, 13, 14]);
+        state.selected = 5;
+        let lines = tui.picker_lines(&state, 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("filter: ") && line.contains("SESSION 1"))
+        );
+        let highlighted = lines.iter().find(|line| line.contains("10 · ")).unwrap();
+        assert!(
+            highlighted.contains(&paint_bold("session 1", tui.theme.accent)),
+            "{highlighted}"
+        );
+
+        let state = PickerState::new("Sessions", "", &items, "zzz");
+        let lines = tui.picker_lines(&state, 80);
+        assert!(lines.iter().any(|line| line.contains("no matches")));
     }
 
     #[test]
