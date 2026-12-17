@@ -23,6 +23,9 @@ pub struct Theme {
     pub accent: Option<Rgb>,
     pub dim: Option<Rgb>,
     pub error: Option<Rgb>,
+    pub keyword: Option<Rgb>,
+    pub string: Option<Rgb>,
+    pub number: Option<Rgb>,
 }
 
 impl Theme {
@@ -39,19 +42,24 @@ impl Theme {
     pub fn from_map(map: &HashMap<String, String>) -> Theme {
         let get = |key: &str| map.get(key).and_then(|value| parse_hex(value));
         let fg = get("TKING_THEME_FOREGROUND");
+        let accent = get("TKING_THEME_ANSI_4").or_else(|| get("TKING_THEME_CURSOR"));
+        let dim = get("TKING_THEME_ANSI_8").or_else(|| {
+            fg.map(|(r, g, b)| {
+                (
+                    (r as u16 / 2 + 64) as u8,
+                    (g as u16 / 2 + 64) as u8,
+                    (b as u16 / 2 + 64) as u8,
+                )
+            })
+        });
         Theme {
             fg,
-            accent: get("TKING_THEME_ANSI_4").or_else(|| get("TKING_THEME_CURSOR")),
-            dim: get("TKING_THEME_ANSI_8").or_else(|| {
-                fg.map(|(r, g, b)| {
-                    (
-                        (r as u16 / 2 + 64) as u8,
-                        (g as u16 / 2 + 64) as u8,
-                        (b as u16 / 2 + 64) as u8,
-                    )
-                })
-            }),
+            accent,
+            dim,
             error: get("TKING_THEME_ANSI_1"),
+            keyword: get("TKING_THEME_ANSI_5").or(accent),
+            string: get("TKING_THEME_ANSI_2").or(accent),
+            number: get("TKING_THEME_ANSI_6").or(accent),
         }
     }
 
@@ -1540,6 +1548,16 @@ mod tests {
         let theme = Theme::from_map(&map);
         assert_eq!(theme.fg, Some((255, 255, 255)));
         assert_eq!(theme.accent, Some((0, 0, 255)));
+        assert_eq!(theme.keyword, Some((0, 0, 255)));
+        assert_eq!(theme.string, Some((0, 0, 255)));
+        assert_eq!(theme.number, Some((0, 0, 255)));
+        map.insert("TKING_THEME_ANSI_5".to_owned(), "#ff00ff".to_owned());
+        map.insert("TKING_THEME_ANSI_2".to_owned(), "#00ff00".to_owned());
+        map.insert("TKING_THEME_ANSI_6".to_owned(), "#00ffff".to_owned());
+        let theme = Theme::from_map(&map);
+        assert_eq!(theme.keyword, Some((255, 0, 255)));
+        assert_eq!(theme.string, Some((0, 255, 0)));
+        assert_eq!(theme.number, Some((0, 255, 255)));
         assert_eq!(paint("x", Some((1, 2, 3))), "\x1b[38;2;1;2;3mx\x1b[0m");
     }
 

@@ -89,7 +89,7 @@ fn render_inline(text: &str, theme: &Theme) -> String {
 
 pub struct MarkdownLite {
     pending: String,
-    in_code: bool,
+    code_lang: Option<String>,
 }
 
 impl Default for MarkdownLite {
@@ -102,12 +102,12 @@ impl MarkdownLite {
     pub fn new() -> MarkdownLite {
         MarkdownLite {
             pending: String::new(),
-            in_code: false,
+            code_lang: None,
         }
     }
 
     pub fn in_code(&self) -> bool {
-        self.in_code
+        self.code_lang.is_some()
     }
 
     pub fn feed(&mut self, chunk: &str, theme: &Theme) -> String {
@@ -140,12 +140,20 @@ impl MarkdownLite {
 
     fn render_line(&mut self, line: &str, theme: &Theme) -> Option<String> {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            self.in_code = !self.in_code;
+        if let Some(info) = trimmed.strip_prefix("```") {
+            if self.code_lang.is_some() {
+                self.code_lang = None;
+            } else {
+                let tag = info.split_whitespace().next().unwrap_or("");
+                self.code_lang = Some(tag.to_lowercase());
+            }
             return None;
         }
-        if self.in_code {
-            return Some(paint(line, theme.dim));
+        if let Some(tag) = self.code_lang.as_deref() {
+            return Some(match code_lang(tag) {
+                Some(lang) => highlight_code(line, lang, theme),
+                None => paint(line, theme.dim),
+            });
         }
         let hashes = line.chars().take_while(|ch| *ch == '#').count();
         if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
@@ -162,6 +170,312 @@ impl MarkdownLite {
         }
         Some(render_inline(line, theme))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeLang {
+    Rust,
+    Js,
+    Python,
+    Shell,
+    CLike,
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+const JS_KEYWORDS: &[&str] = &[
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "self", "try",
+    "while", "with", "yield",
+];
+const SHELL_KEYWORDS: &[&str] = &[
+    "alias", "case", "cd", "do", "done", "echo", "elif", "else", "esac", "exit", "export", "fi",
+    "for", "function", "if", "in", "local", "readonly", "return", "set", "shift", "source", "then",
+    "trap", "unset", "while",
+];
+const C_LIKE_KEYWORDS: &[&str] = &[
+    "auto",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "chan",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "defer",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "func",
+    "function",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "inline",
+    "int",
+    "interface",
+    "let",
+    "long",
+    "map",
+    "namespace",
+    "new",
+    "null",
+    "nullptr",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "range",
+    "register",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typedef",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "var",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+];
+
+fn code_lang(tag: &str) -> Option<CodeLang> {
+    match tag {
+        "rust" | "rs" => Some(CodeLang::Rust),
+        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" => Some(CodeLang::Js),
+        "py" | "python" => Some(CodeLang::Python),
+        "sh" | "bash" | "shell" | "zsh" | "console" => Some(CodeLang::Shell),
+        "c" | "h" | "cpp" | "c++" | "cc" | "hpp" | "cs" | "csharp" | "java" | "go" | "kotlin"
+        | "kt" | "swift" | "php" | "json" => Some(CodeLang::CLike),
+        _ => None,
+    }
+}
+
+impl CodeLang {
+    fn keywords(self) -> &'static [&'static str] {
+        match self {
+            CodeLang::Rust => RUST_KEYWORDS,
+            CodeLang::Js => JS_KEYWORDS,
+            CodeLang::Python => PYTHON_KEYWORDS,
+            CodeLang::Shell => SHELL_KEYWORDS,
+            CodeLang::CLike => C_LIKE_KEYWORDS,
+        }
+    }
+
+    fn hash_comment(self) -> bool {
+        matches!(self, CodeLang::Python | CodeLang::Shell)
+    }
+
+    fn backtick_strings(self) -> bool {
+        matches!(self, CodeLang::Js | CodeLang::Shell)
+    }
+
+    fn char_literals_only(self) -> bool {
+        matches!(self, CodeLang::Rust)
+    }
+}
+
+/// A Rust char literal (`'x'`, `'\n'`, `'\''`); a lifetime (`'a`) is not one.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    match chars.get(start + 1)? {
+        '\\' => {
+            let end = quoted_end(chars, start, '\'')?;
+            (end - start <= 12).then_some(end)
+        }
+        _ => (chars.get(start + 2) == Some(&'\'')).then_some(start + 3),
+    }
+}
+
+fn quoted_end(chars: &[char], start: usize, quote: char) -> Option<usize> {
+    let mut index = start + 1;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if ch == quote {
+            return Some(index + 1);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Colors comments, strings, numbers and keywords of one code line with the
+/// theme colors; the plain text stays as it was.
+fn highlight_code(line: &str, lang: CodeLang, theme: &Theme) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let base = theme.fg.or(theme.dim);
+    let keyword_color = theme.keyword.or(theme.accent);
+    let string_color = theme.string.or(theme.accent);
+    let number_color = theme.number.or(theme.accent);
+    let comment_color = theme.dim;
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if lang.hash_comment() && ch == '#' {
+            let rest: String = chars[index..].iter().collect();
+            out.push_str(&paint(&rest, comment_color));
+            break;
+        }
+        if !lang.hash_comment() && ch == '/' && chars.get(index + 1) == Some(&'/') {
+            let rest: String = chars[index..].iter().collect();
+            out.push_str(&paint(&rest, comment_color));
+            break;
+        }
+        if !lang.hash_comment() && ch == '/' && chars.get(index + 1) == Some(&'*') {
+            let mut end = chars.len();
+            let mut probe = index + 2;
+            while probe + 1 < chars.len() {
+                if chars[probe] == '*' && chars[probe + 1] == '/' {
+                    end = probe + 2;
+                    break;
+                }
+                probe += 1;
+            }
+            let segment: String = chars[index..end].iter().collect();
+            out.push_str(&paint(&segment, comment_color));
+            index = end;
+            continue;
+        }
+        let string_end = if ch == '"' || (lang.backtick_strings() && ch == '`') {
+            quoted_end(&chars, index, ch)
+        } else if ch == '\'' {
+            if lang.char_literals_only() {
+                char_literal_end(&chars, index)
+            } else {
+                quoted_end(&chars, index, ch)
+            }
+        } else {
+            None
+        };
+        if let Some(end) = string_end {
+            let segment: String = chars[index..end].iter().collect();
+            out.push_str(&paint(&segment, string_color));
+            index = end;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut end = index + 1;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '.')
+            {
+                end += 1;
+            }
+            let segment: String = chars[index..end].iter().collect();
+            out.push_str(&paint(&segment, number_color));
+            index = end;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = index + 1;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let word: String = chars[index..end].iter().collect();
+            let color = if lang.keywords().contains(&word.as_str()) {
+                keyword_color
+            } else {
+                base
+            };
+            out.push_str(&paint(&word, color));
+            index = end;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < chars.len() {
+            let next = chars[end];
+            let interesting = next.is_ascii_alphanumeric()
+                || next == '_'
+                || next == '"'
+                || next == '\''
+                || (lang.backtick_strings() && next == '`')
+                || (lang.hash_comment() && next == '#')
+                || (!lang.hash_comment() && next == '/');
+            if interesting {
+                break;
+            }
+            end += 1;
+        }
+        let segment: String = chars[index..end].iter().collect();
+        out.push_str(&paint(&segment, base));
+        index = end;
+    }
+    out
 }
 
 fn one_line(text: &str, limit: usize) -> String {
@@ -341,10 +655,13 @@ mod tests {
 
     fn theme() -> Theme {
         Theme {
-            fg: None,
+            fg: Some((255, 255, 255)),
             accent: Some((0, 0, 255)),
             dim: Some((128, 128, 128)),
             error: Some((255, 0, 0)),
+            keyword: Some((255, 0, 255)),
+            string: Some((0, 255, 0)),
+            number: Some((0, 255, 255)),
         }
     }
 
@@ -385,6 +702,106 @@ mod tests {
         md.feed("```\npartial", &theme);
         assert!(md.in_code());
         assert_eq!(strip_ansi(&md.flush(&theme)), "partial\n");
+    }
+
+    #[test]
+    fn highlight_code_colors_keywords_strings_comments_and_numbers() {
+        let theme = theme();
+        let line = highlight_code("let x = 42; // note", CodeLang::Rust, &theme);
+        assert!(line.contains("\x1b[38;2;255;0;255mlet\x1b[0m"), "{line:?}");
+        assert!(line.contains("\x1b[38;2;0;255;255m42\x1b[0m"), "{line:?}");
+        assert!(
+            line.contains("\x1b[38;2;128;128;128m// note\x1b[0m"),
+            "{line:?}"
+        );
+        assert_eq!(strip_ansi(&line), "let x = 42; // note");
+        assert_eq!(visible_width(&line), "let x = 42; // note".chars().count());
+
+        let line = highlight_code("print(\"hi\")  # done", CodeLang::Python, &theme);
+        assert!(line.contains("\x1b[38;2;0;255;0m\"hi\"\x1b[0m"), "{line:?}");
+        assert!(
+            line.contains("\x1b[38;2;128;128;128m# done\x1b[0m"),
+            "{line:?}"
+        );
+        assert_eq!(strip_ansi(&line), "print(\"hi\")  # done");
+
+        let line = highlight_code("fn main() { /* block */ }", CodeLang::Rust, &theme);
+        assert!(
+            line.contains("\x1b[38;2;128;128;128m/* block */\x1b[0m"),
+            "{line:?}"
+        );
+        assert!(line.contains("\x1b[38;2;255;0;255mfn\x1b[0m"), "{line:?}");
+
+        let line = highlight_code("const s = 'a\\'b'; // x", CodeLang::Js, &theme);
+        assert!(
+            line.contains("\x1b[38;2;0;255;0m'a\\'b'\x1b[0m"),
+            "{line:?}"
+        );
+        assert_eq!(strip_ansi(&line), "const s = 'a\\'b'; // x");
+
+        let line = highlight_code("let c = 'x'; let e = '\\n';", CodeLang::Rust, &theme);
+        assert!(line.contains("\x1b[38;2;0;255;0m'x'\x1b[0m"), "{line:?}");
+        assert!(line.contains("\x1b[38;2;0;255;0m'\\n'\x1b[0m"), "{line:?}");
+        assert_eq!(strip_ansi(&line), "let c = 'x'; let e = '\\n';");
+
+        let line = highlight_code("", CodeLang::Rust, &theme);
+        assert_eq!(line, "");
+        let line = highlight_code("// привет", CodeLang::Rust, &theme);
+        assert!(
+            line.contains("\x1b[38;2;128;128;128m// привет\x1b[0m"),
+            "{line:?}"
+        );
+        assert_eq!(visible_width(&line), "// привет".chars().count());
+    }
+
+    #[test]
+    fn highlight_code_does_not_treat_rust_lifetimes_as_strings() {
+        let theme = theme();
+        let line = highlight_code("fn foo<'a>(x: &'a str) {}", CodeLang::Rust, &theme);
+        assert!(!line.contains("\x1b[38;2;0;255;0m"), "{line:?}");
+        assert!(line.contains("\x1b[38;2;255;0;255mfn\x1b[0m"), "{line:?}");
+        assert_eq!(strip_ansi(&line), "fn foo<'a>(x: &'a str) {}");
+
+        let line = highlight_code("fn f<'a>() // don't", CodeLang::Rust, &theme);
+        assert!(!line.contains("\x1b[38;2;0;255;0m"), "{line:?}");
+        assert!(
+            line.contains("\x1b[38;2;128;128;128m// don't\x1b[0m"),
+            "{line:?}"
+        );
+        assert_eq!(strip_ansi(&line), "fn f<'a>() // don't");
+    }
+
+    #[test]
+    fn markdown_highlights_fenced_code_by_language() {
+        let theme = theme();
+        let mut md = MarkdownLite::new();
+        let rendered = md.feed(
+            "```rust\nfn main() {}\n```\n```\nplain\n```\n```unknown\nraw\n```\n```ts title=demo\nconst x = 1;\n```\n",
+            &theme,
+        );
+        let plain: Vec<String> = rendered.lines().map(strip_ansi).collect();
+        assert_eq!(plain, vec!["fn main() {}", "plain", "raw", "const x = 1;"]);
+        assert!(
+            rendered.contains("\x1b[38;2;255;0;255mfn\x1b[0m"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("\x1b[38;2;255;0;255mconst\x1b[0m"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("\x1b[38;2;128;128;128mplain\x1b[0m"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("\x1b[38;2;128;128;128mraw\x1b[0m"),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            visible_width(rendered.lines().next().unwrap()),
+            "fn main() {}".chars().count()
+        );
+        assert!(!md.in_code());
     }
 
     #[test]
