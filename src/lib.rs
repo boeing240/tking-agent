@@ -2571,6 +2571,7 @@ pub fn input_action_name(action: &InputAction) -> &'static str {
     match action {
         InputAction::None => "none",
         InputAction::Submit(_) => "submit",
+        InputAction::ConfirmPaste { .. } => "confirm_paste",
         InputAction::Cancel => "cancel",
         InputAction::Exit => "exit",
         InputAction::Browse { .. } => "browse",

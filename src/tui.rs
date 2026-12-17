@@ -132,9 +132,138 @@ fn paint_highlighted(
 pub enum InputAction {
     None,
     Submit(String),
+    ConfirmPaste { text: String, summary: String },
     Cancel,
     Exit,
     Browse { search: bool, scroll_up: bool },
+}
+
+/// One logical input segment: an individual key press, or a burst of plain
+/// text keys (a paste delivered by ConPTY) collapsed into text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyInput {
+    Key(KeyEvent),
+    Paste(String),
+}
+
+fn is_paste_key(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            Some(ch)
+        }
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            Some('\t')
+        }
+        _ => None,
+    }
+}
+
+/// A key that continues an already-started paste: plain text characters, tabs
+/// and the ConPTY pasted-newline signature (`Enter + CONTROL`). A plain Enter
+/// is a deliberate submit, not paste text.
+pub fn paste_continuation_char(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            Some(ch)
+        }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => Some('\n'),
+        KeyCode::Tab
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            Some('\t')
+        }
+        _ => None,
+    }
+}
+
+/// Collects the key events that follow `first` in a fast burst (`next` returns
+/// `None` once the input has been idle for a few milliseconds). ConPTY
+/// delivers a paste as individual key events, with newlines as `Enter +
+/// CONTROL`, so consecutive runs of two or more text keys become pasted text
+/// (newlines become text instead of submitting the prompt) and a lone
+/// `Enter + CONTROL` is a pasted newline, never a submit. Every other key
+/// (arrows, Backspace, Esc, Ctrl/Alt combinations, a plain Enter) stays an
+/// individual key in the original order.
+pub fn key_input(first: KeyEvent, mut next: impl FnMut() -> Option<KeyEvent>) -> Vec<KeyInput> {
+    let mut batch = vec![first];
+    while batch.len() < 1_000_000 {
+        match next() {
+            Some(key) => batch.push(key),
+            None => break,
+        }
+    }
+    let mut inputs = Vec::new();
+    let mut run: Vec<KeyEvent> = Vec::new();
+    let flush = |run: &mut Vec<KeyEvent>, inputs: &mut Vec<KeyInput>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            let key = run.pop().unwrap();
+            let pasted_newline =
+                key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL);
+            if pasted_newline {
+                inputs.push(KeyInput::Paste("\n".to_owned()));
+            } else {
+                inputs.push(KeyInput::Key(key));
+            }
+            return;
+        }
+        let mut text = String::new();
+        for key in run.drain(..) {
+            if let Some(ch) = is_paste_key(&key) {
+                text.push(ch);
+            }
+        }
+        inputs.push(KeyInput::Paste(text));
+    };
+    for key in batch {
+        if is_paste_key(&key).is_some() {
+            run.push(key);
+        } else {
+            flush(&mut run, &mut inputs);
+            inputs.push(KeyInput::Key(key));
+        }
+    }
+    flush(&mut run, &mut inputs);
+    inputs
+}
+
+/// Merges the keys that continue a paste (each `next(idle)` waits up to `idle`
+/// for one event) into one string, so a paste delivered in several chunks is
+/// classified (inline vs block) as a whole. Non-continuation keys and non-key
+/// events are returned in order for the caller to handle afterwards.
+pub fn collect_paste(
+    mut text: String,
+    idle: Duration,
+    mut next: impl FnMut(Duration) -> Option<Event>,
+) -> (String, Vec<Event>) {
+    let mut deferred = Vec::new();
+    while let Some(event) = next(idle) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => continue,
+            Event::Key(key) => match paste_continuation_char(&key) {
+                Some(ch) => text.push(ch),
+                None => {
+                    deferred.push(Event::Key(key));
+                    break;
+                }
+            },
+            other => deferred.push(other),
+        }
+    }
+    (text, deferred)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +442,19 @@ pub enum ChooseAction {
     None,
 }
 
+fn chooser_key_ignored(key: &KeyEvent, elapsed: Duration, burst: usize) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+        return true;
+    }
+    if burst > 1 {
+        return true;
+    }
+    if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Enter) {
+        return true;
+    }
+    matches!(key.code, KeyCode::Enter) && elapsed < Duration::from_millis(120)
+}
+
 pub fn choose_action(code: KeyCode, _selected: usize, count: usize) -> ChooseAction {
     if count == 0 {
         return ChooseAction::None;
@@ -413,10 +555,8 @@ fn wrap_line(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Cleans one transcript line: strips ANSI/OSC sequences, expands tabs to
-/// the next 8-column stop, and drops CR and other control characters.
-fn sanitize_line(text: &str) -> String {
-    let plain = strip_ansi(text);
+/// Expands tabs to 8-column stops and drops CR and control characters.
+fn clean_line(plain: &str) -> String {
     let mut out = String::with_capacity(plain.len());
     let mut col = 0usize;
     for ch in plain.chars() {
@@ -437,6 +577,37 @@ fn sanitize_line(text: &str) -> String {
         }
     }
     out
+}
+
+/// Cleans one transcript line: strips ANSI/OSC sequences, expands tabs to
+/// the next 8-column stop, and drops CR and other control characters.
+fn sanitize_line(text: &str) -> String {
+    clean_line(&strip_ansi(text))
+}
+
+fn line_label(lines: usize) -> String {
+    if lines == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{lines} lines")
+    }
+}
+
+fn paste_label(id: usize, lines: usize, chars: usize) -> String {
+    format!("[paste #{id}: {}, {chars} chars]", line_label(lines))
+}
+
+/// Cleans pasted text: CRLF/CR become LF, escape sequences (OSC/DCS/APC/PM/SOS
+/// up to BEL or ST) are stripped before splitting into lines, and every line
+/// has tabs expanded and control characters dropped.
+fn sanitize_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let plain = strip_ansi(&normalized);
+    plain
+        .split('\n')
+        .map(clean_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_bg_badge(part: &str) -> bool {
@@ -639,6 +810,23 @@ fn apply_pager_key(key: &KeyEvent, view: &mut TranscriptView) -> PagerOutcome {
     PagerOutcome::Continue
 }
 
+/// A multiline or large paste collapsed to one marker character in the input;
+/// the text is expanded back on submit. The marker is a private-use character
+/// that cannot be typed and is chosen to be absent from the input, the paste
+/// text, the stashed draft and the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PasteBlock {
+    marker: char,
+    id: usize,
+    text: String,
+    lines: usize,
+    chars: usize,
+}
+
+/// Pasted text up to this many characters on one line goes inline; anything
+/// longer or multiline becomes a paste block.
+const PASTE_INLINE_MAX_CHARS: usize = 500;
+
 pub struct Tui {
     pub theme: Theme,
     pub prompt: String,
@@ -668,6 +856,8 @@ pub struct Tui {
     completion: Option<CompletionState>,
     completion_dismissed: Option<String>,
     transcript: Vec<String>,
+    paste_blocks: Vec<PasteBlock>,
+    next_paste_id: usize,
 }
 
 impl Default for Tui {
@@ -707,6 +897,8 @@ impl Tui {
             completion: None,
             completion_dismissed: None,
             transcript: Vec::new(),
+            paste_blocks: Vec::new(),
+            next_paste_id: 1,
         }
     }
 
@@ -976,11 +1168,12 @@ impl Tui {
     fn live_layout(&self, width: usize) -> LiveLayout {
         let width = width.max(1);
         let prompt = self.prompt.chars().count();
-        let target = prompt + self.cursor;
+        let target = prompt + self.display_cursor();
+        let display = self.display_input();
         let mut row = 0usize;
         let mut column = 0usize;
         let mut cursor = None;
-        for (consumed, ch) in self.prompt.chars().chain(self.input.chars()).enumerate() {
+        for (consumed, ch) in self.prompt.chars().chain(display.chars()).enumerate() {
             if consumed == target {
                 cursor = Some((row, column.min(width - 1)));
             }
@@ -1044,7 +1237,7 @@ impl Tui {
                 text.push_str(&paint(&placeholder, self.theme.dim));
             }
         } else {
-            text.push_str(&self.input.replace('\n', "\r\n"));
+            text.push_str(&self.display_input().replace('\n', "\r\n"));
         }
         if layout.end_column < width {
             text.push_str("\x1b[K");
@@ -1359,15 +1552,24 @@ impl Tui {
         let width = self.terminal_width().max(1);
         let mut selected = 0usize;
         let mut drawn = self.draw_chooser(title, message, options, selected, width, highlights);
+        let opened = Instant::now();
         let result = loop {
-            let key = loop {
-                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-                    match event::read() {
-                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
-                        _ => {}
-                    }
+            let mut keys = Vec::new();
+            let mut wait = Duration::from_millis(50);
+            while event::poll(wait).unwrap_or(false) {
+                if let Ok(Event::Key(key)) = event::read()
+                    && key.kind != KeyEventKind::Release
+                {
+                    keys.push(key);
+                    wait = Duration::from_millis(25);
                 }
+            }
+            let Some(key) = keys.first().copied() else {
+                continue;
             };
+            if chooser_key_ignored(&key, opened.elapsed(), keys.len()) {
+                continue;
+            }
             match choose_action(key.code, selected, options.len()) {
                 ChooseAction::Up => {
                     selected = if selected == 0 {
@@ -1829,6 +2031,7 @@ impl Tui {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
         let action = self.handle_key_inner(key);
+        self.prune_paste_blocks();
         let moving_in_completion =
             self.completion.is_some() && matches!(key.code, KeyCode::Up | KeyCode::Down);
         if !moving_in_completion {
@@ -1845,24 +2048,16 @@ impl Tui {
                 self.insert_char('\n');
                 InputAction::None
             }
+            KeyCode::Enter if modifiers.contains(KeyModifiers::CONTROL) => InputAction::None,
             KeyCode::Enter => {
-                let text = std::mem::take(&mut self.input);
-                self.cursor = 0;
-                self.history_index = None;
-                self.stashed.clear();
-                self.completion = None;
-                if !text.trim().is_empty() {
-                    self.input_hint = None;
-                    if self.history.last().map(String::as_str) != Some(text.as_str()) {
-                        self.history.push(text.clone());
-                    }
-                    if self.raw {
-                        let _ = save_history(&self.history_path, &self.history);
-                    }
-                    InputAction::Submit(text)
-                } else {
-                    InputAction::None
+                if self.input_references_paste() {
+                    return InputAction::ConfirmPaste {
+                        text: self.expanded_input(),
+                        summary: self.paste_summary(),
+                    };
                 }
+                let text = self.input.clone();
+                self.finish_submit(text)
             }
             KeyCode::Tab => {
                 self.accept_completion();
@@ -1878,6 +2073,7 @@ impl Tui {
                     InputAction::Cancel
                 } else {
                     self.input.clear();
+                    self.paste_blocks.clear();
                     self.cursor = 0;
                     self.history_index = None;
                     InputAction::None
@@ -1926,7 +2122,11 @@ impl Tui {
                 if !modifiers.contains(KeyModifiers::CONTROL)
                     && !modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.insert_char(ch);
+                if self.paste_block(ch).is_some() {
+                    self.paste(&ch.to_string());
+                } else {
+                    self.insert_char(ch);
+                }
                 InputAction::None
             }
             KeyCode::Backspace => {
@@ -1986,14 +2186,153 @@ impl Tui {
         }
     }
 
-    pub fn insert_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch == '\r' {
-                continue;
+    /// Handles a bracketed paste: control sequences and tabs are sanitized,
+    /// small single-line text goes inline, and multiline or large text becomes
+    /// a collapsed block that expands on submit after confirmation.
+    pub fn paste(&mut self, text: &str) {
+        let clean = sanitize_paste(text);
+        if clean.trim().is_empty() {
+            return;
+        }
+        let lines = clean.split('\n').count();
+        let chars = clean.chars().count();
+        let collides = clean
+            .chars()
+            .any(|ch| self.paste_blocks.iter().any(|block| block.marker == ch));
+        if lines > 1 || chars > PASTE_INLINE_MAX_CHARS || collides {
+            self.insert_paste_block(clean, lines, chars);
+        } else {
+            for ch in clean.chars() {
+                self.insert_char(ch);
             }
-            self.insert_char(ch);
         }
         self.refresh_completion();
+    }
+
+    fn pick_marker(&self, text: &str) -> char {
+        let taken = |ch: char| {
+            self.input.contains(ch)
+                || text.contains(ch)
+                || self.stashed.contains(ch)
+                || self.history.iter().any(|entry| entry.contains(ch))
+                || self.paste_blocks.iter().any(|block| block.marker == ch)
+        };
+        for range in [0xE000u32..=0xF8FF, 0xF0000..=0xFFFFD] {
+            for code in range {
+                if let Some(ch) = char::from_u32(code)
+                    && !taken(ch)
+                {
+                    return ch;
+                }
+            }
+        }
+        '\u{E000}'
+    }
+
+    fn insert_paste_block(&mut self, text: String, lines: usize, chars: usize) {
+        self.prune_paste_blocks();
+        let marker = self.pick_marker(&text);
+        let id = self.next_paste_id.max(1);
+        self.next_paste_id = id + 1;
+        let index = self.byte_index(self.cursor);
+        self.input.insert(index, marker);
+        self.cursor += 1;
+        self.paste_blocks.push(PasteBlock {
+            marker,
+            id,
+            text,
+            lines,
+            chars,
+        });
+    }
+
+    fn prune_paste_blocks(&mut self) {
+        self.paste_blocks.retain(|block| {
+            self.input.contains(block.marker) || self.stashed.contains(block.marker)
+        });
+    }
+
+    fn paste_block(&self, ch: char) -> Option<&PasteBlock> {
+        self.paste_blocks.iter().find(|block| block.marker == ch)
+    }
+
+    fn input_references_paste(&self) -> bool {
+        self.input.chars().any(|ch| self.paste_block(ch).is_some())
+    }
+
+    /// The input with every paste marker replaced by its text.
+    fn expanded_input(&self) -> String {
+        let mut text = String::with_capacity(self.input.len());
+        for ch in self.input.chars() {
+            match self.paste_block(ch) {
+                Some(block) => text.push_str(&block.text),
+                None => text.push(ch),
+            }
+        }
+        text
+    }
+
+    fn display_input(&self) -> String {
+        let mut out = String::with_capacity(self.input.len());
+        for ch in self.input.chars() {
+            match self.paste_block(ch) {
+                Some(block) => out.push_str(&paste_label(block.id, block.lines, block.chars)),
+                None => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn display_cursor(&self) -> usize {
+        self.input
+            .chars()
+            .take(self.cursor)
+            .map(|ch| match self.paste_block(ch) {
+                Some(block) => paste_label(block.id, block.lines, block.chars)
+                    .chars()
+                    .count(),
+                None => 1,
+            })
+            .sum()
+    }
+
+    fn paste_summary(&self) -> String {
+        let blocks: Vec<&PasteBlock> = self
+            .paste_blocks
+            .iter()
+            .filter(|block| self.input.contains(block.marker))
+            .collect();
+        let lines: usize = blocks.iter().map(|block| block.lines).sum();
+        let chars: usize = blocks.iter().map(|block| block.chars).sum();
+        let label = line_label(lines);
+        if blocks.len() > 1 {
+            format!("{} pastes, {label}, {chars} chars", blocks.len())
+        } else {
+            format!("{label}, {chars} chars")
+        }
+    }
+
+    /// Finalizes a submit: clears the input and paste blocks, records history,
+    /// and returns `Submit` (or `None` for blank input).
+    pub fn finish_submit(&mut self, text: String) -> InputAction {
+        self.input.clear();
+        self.paste_blocks.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.stashed.clear();
+        self.completion = None;
+        if !text.trim().is_empty() {
+            self.input_hint = None;
+            if self.history.last().map(String::as_str) != Some(text.as_str()) {
+                self.history.push(text.clone());
+            }
+            if self.raw {
+                let _ = save_history(&self.history_path, &self.history);
+            }
+            InputAction::Submit(text)
+        } else {
+            InputAction::None
+        }
     }
 
     fn insert_char(&mut self, ch: char) {
@@ -3203,5 +3542,449 @@ mod tests {
         let draw = tui.live_draw_sequence(80);
         assert!(draw.contains("Enter send"), "{draw}");
         assert!(tui.input_hint.is_none());
+    }
+
+    #[test]
+    fn paste_sanitizes_control_sequences_and_newlines() {
+        assert_eq!(
+            sanitize_paste("a\r\nb\rc\x1b[31mred\x1b[0m\x07\tz\n"),
+            "a\nb\ncred    z\n"
+        );
+        assert_eq!(
+            sanitize_paste("  keep\n\nindent\n\n"),
+            "  keep\n\nindent\n\n"
+        );
+        assert_eq!(sanitize_paste("\x1b]0;title\x07tail"), "tail");
+        assert_eq!(sanitize_paste("\x1b]0;title\nbody\x07tail"), "\nbodytail");
+        assert_eq!(sanitize_paste("line1\x1b\nline2"), "line1\nline2");
+        assert_eq!(sanitize_paste("a\x1b[31\nhello"), "a\nhello");
+        assert_eq!(sanitize_paste("a\x1bPpayload\nb"), "a\nb");
+        assert_eq!(sanitize_paste("a\x1b_payload\x1b\\b"), "ab");
+        assert_eq!(sanitize_paste("a\u{009b}31mb"), "ab");
+        assert_eq!(sanitize_paste("a\u{009d}0;t\u{009c}b"), "ab");
+    }
+
+    #[test]
+    fn small_single_line_paste_inserts_inline_at_the_cursor() {
+        let mut tui = Tui::new();
+        tui.paste("\x1b[31m\x07\r\n");
+        assert_eq!(tui.input, "");
+        tui.paste("hello world");
+        assert_eq!(tui.input, "hello world");
+        tui.cursor = 5;
+        tui.paste(" there");
+        assert_eq!(tui.input, "hello there world");
+        assert_eq!(tui.cursor, 11);
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("hello there world".to_owned()));
+    }
+
+    #[test]
+    fn paste_with_a_trailing_newline_becomes_a_block() {
+        let mut tui = Tui::new();
+        tui.paste("hello world\n");
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("[paste #1: 2 lines, 12 chars]"), "{draw}");
+        assert_eq!(tui.expanded_input(), "hello world\n");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: "hello world\n".to_owned(),
+                summary: "2 lines, 12 chars".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn queued_key_burst_with_newlines_is_one_paste() {
+        let rest = vec![
+            key(KeyCode::Char('b'), KeyModifiers::NONE),
+            key(KeyCode::Enter, KeyModifiers::CONTROL),
+            key(KeyCode::Char('c'), KeyModifiers::NONE),
+        ];
+        let mut iter = rest.into_iter();
+        let input = key_input(key(KeyCode::Char('a'), KeyModifiers::NONE), &mut || {
+            iter.next()
+        });
+        assert_eq!(input, vec![KeyInput::Paste("ab\nc".to_owned())]);
+
+        let input = key_input(key(KeyCode::Enter, KeyModifiers::NONE), &mut || None);
+        assert_eq!(
+            input,
+            vec![KeyInput::Key(key(KeyCode::Enter, KeyModifiers::NONE))]
+        );
+
+        let mut iter = vec![key(KeyCode::Enter, KeyModifiers::NONE)].into_iter();
+        let input = key_input(key(KeyCode::Enter, KeyModifiers::NONE), &mut || iter.next());
+        assert_eq!(input, vec![KeyInput::Paste("\n\n".to_owned())]);
+        let mut tui = Tui::new();
+        if let [KeyInput::Paste(text)] = input.as_slice() {
+            tui.paste(text);
+        }
+        assert_eq!(tui.input, "");
+    }
+
+    #[test]
+    fn key_burst_with_non_text_keys_replays_every_key() {
+        let left = key(KeyCode::Left, KeyModifiers::NONE);
+        let backspace = key(KeyCode::Backspace, KeyModifiers::NONE);
+        let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let batch = vec![
+            key(KeyCode::Char('b'), KeyModifiers::NONE),
+            left,
+            backspace,
+            ctrl_c,
+        ];
+        let mut iter = batch.clone().into_iter();
+        let input = key_input(key(KeyCode::Char('a'), KeyModifiers::NONE), &mut || {
+            iter.next()
+        });
+        assert_eq!(
+            input,
+            vec![
+                KeyInput::Paste("ab".to_owned()),
+                KeyInput::Key(left),
+                KeyInput::Key(backspace),
+                KeyInput::Key(ctrl_c),
+            ]
+        );
+
+        let mut iter = vec![key(KeyCode::Left, KeyModifiers::NONE)].into_iter();
+        let input = key_input(key(KeyCode::Left, KeyModifiers::NONE), &mut || iter.next());
+        assert_eq!(
+            input,
+            vec![
+                KeyInput::Key(key(KeyCode::Left, KeyModifiers::NONE)),
+                KeyInput::Key(key(KeyCode::Left, KeyModifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_burst_without_newlines_stays_inline_and_submits() {
+        let mut iter = vec![key(KeyCode::Char('i'), KeyModifiers::NONE)].into_iter();
+        let input = key_input(key(KeyCode::Char('h'), KeyModifiers::NONE), &mut || {
+            iter.next()
+        });
+        let mut tui = Tui::new();
+        for input in input {
+            match input {
+                KeyInput::Paste(text) => tui.paste(&text),
+                KeyInput::Key(key) => {
+                    tui.handle_key(key);
+                }
+            }
+        }
+        assert_eq!(tui.input, "hi");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("hi".to_owned()));
+    }
+
+    #[test]
+    fn lone_pasted_newline_is_never_a_submit() {
+        let inputs = key_input(key(KeyCode::Enter, KeyModifiers::CONTROL), &mut || None);
+        assert_eq!(inputs, vec![KeyInput::Paste("\n".to_owned())]);
+        let mut tui = Tui::new();
+        type_text(&mut tui, "draft");
+        for input in inputs {
+            if let KeyInput::Paste(text) = input {
+                tui.paste(&text);
+            }
+        }
+        assert_eq!(tui.input, "draft");
+        assert!(tui.paste_blocks.is_empty());
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(action, InputAction::None);
+        assert_eq!(tui.input, "draft");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("draft".to_owned()));
+    }
+
+    #[test]
+    fn mixed_batch_keeps_pasted_newlines_inside_paste_text() {
+        let batch = vec![
+            key(KeyCode::Char('b'), KeyModifiers::NONE),
+            key(KeyCode::Enter, KeyModifiers::CONTROL),
+            key(KeyCode::Char('c'), KeyModifiers::NONE),
+            key(KeyCode::Backspace, KeyModifiers::NONE),
+        ];
+        let mut iter = batch.into_iter();
+        let inputs = key_input(key(KeyCode::Char('a'), KeyModifiers::NONE), &mut || {
+            iter.next()
+        });
+        assert_eq!(
+            inputs,
+            vec![
+                KeyInput::Paste("ab\nc".to_owned()),
+                KeyInput::Key(key(KeyCode::Backspace, KeyModifiers::NONE)),
+            ]
+        );
+        let mut tui = Tui::new();
+        let mut submitted = false;
+        for input in inputs {
+            match input {
+                KeyInput::Paste(text) => tui.paste(&text),
+                KeyInput::Key(key) => {
+                    if matches!(tui.handle_key(key), InputAction::Submit(_)) {
+                        submitted = true;
+                    }
+                }
+            }
+        }
+        assert!(!submitted);
+        assert_eq!(tui.input, "");
+        assert!(tui.paste_blocks.is_empty());
+    }
+
+    #[test]
+    fn paste_continuation_merges_chunks_and_stops_at_a_typed_key() {
+        let events = vec![
+            Event::Key(key(KeyCode::Char('c'), KeyModifiers::NONE)),
+            Event::Key(key(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Event::Key(key(KeyCode::Char('d'), KeyModifiers::NONE)),
+            Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Key(key(KeyCode::Char('x'), KeyModifiers::NONE)),
+        ];
+        let mut iter = events.into_iter();
+        let (text, deferred) = collect_paste("a\nb".to_owned(), Duration::from_millis(120), |_| {
+            iter.next()
+        });
+        assert_eq!(text, "a\nbc\nd");
+        assert_eq!(deferred.len(), 1);
+        assert!(matches!(
+            &deferred[0],
+            Event::Key(k) if k.code == KeyCode::Enter && k.modifiers == KeyModifiers::NONE
+        ));
+        assert!(matches!(
+            iter.next(),
+            Some(Event::Key(k)) if k.code == KeyCode::Char('x')
+        ));
+
+        let events: Vec<Event> = (0..200)
+            .map(|_| Event::Key(key(KeyCode::Char('y'), KeyModifiers::NONE)))
+            .collect();
+        let mut iter = events.into_iter();
+        let (merged, deferred) =
+            collect_paste("x".repeat(400), Duration::from_millis(120), |_| iter.next());
+        assert_eq!(merged.chars().count(), 600);
+        assert!(deferred.is_empty());
+        let mut tui = Tui::new();
+        tui.paste(&merged);
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("[paste #1: 1 line, 600 chars]"), "{draw}");
+    }
+
+    #[test]
+    fn chooser_ignores_pasted_keys_and_repeat_enter() {
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!chooser_key_ignored(&enter, Duration::from_millis(500), 1));
+        assert!(chooser_key_ignored(&enter, Duration::from_millis(10), 1));
+        assert!(chooser_key_ignored(
+            &key(KeyCode::Enter, KeyModifiers::CONTROL),
+            Duration::from_millis(500),
+            1
+        ));
+        let mut repeat = enter;
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(chooser_key_ignored(&repeat, Duration::from_millis(500), 1));
+        assert!(chooser_key_ignored(
+            &key(KeyCode::Char('1'), KeyModifiers::NONE),
+            Duration::from_millis(500),
+            2
+        ));
+        assert!(!chooser_key_ignored(
+            &key(KeyCode::Char('1'), KeyModifiers::NONE),
+            Duration::from_millis(500),
+            1
+        ));
+    }
+
+    #[test]
+    fn multiline_paste_becomes_a_block_and_needs_confirmation() {
+        let mut tui = Tui::new();
+        tui.paste("first\nsecond");
+        let draw = tui.live_draw_sequence(80);
+        assert!(draw.contains("[paste #1: 2 lines, 12 chars]"), "{draw}");
+        assert!(!draw.contains("second"), "{draw}");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: "first\nsecond".to_owned(),
+                summary: "2 lines, 12 chars".to_owned(),
+            }
+        );
+        assert_eq!(tui.expanded_input(), "first\nsecond");
+        let action = tui.finish_submit("first\nsecond".to_owned());
+        assert_eq!(action, InputAction::Submit("first\nsecond".to_owned()));
+        assert!(tui.input.is_empty());
+        assert!(tui.paste_blocks.is_empty());
+        assert_eq!(
+            tui.history.last().map(String::as_str),
+            Some("first\nsecond")
+        );
+    }
+
+    #[test]
+    fn large_single_line_paste_becomes_a_block() {
+        let mut tui = Tui::new();
+        tui.paste(&"x".repeat(500));
+        assert_eq!(tui.input, "x".repeat(500));
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, InputAction::Submit(text) if text.len() == 500));
+
+        let mut tui = Tui::new();
+        let big = "x".repeat(501);
+        tui.paste(&big);
+        assert!(
+            tui.live_draw_sequence(80)
+                .contains("[paste #1: 1 line, 501 chars]")
+        );
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: big,
+                summary: "1 line, 501 chars".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn paste_blocks_expand_around_typed_text_and_stay_distinct() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "see ");
+        tui.paste("a\nb");
+        type_text(&mut tui, " and ");
+        tui.paste("c\nd");
+        let draw = tui.live_draw_sequence(80);
+        assert!(
+            draw.contains("see [paste #1: 2 lines, 3 chars] and [paste #2: 2 lines, 3 chars]"),
+            "{draw}"
+        );
+        assert_eq!(tui.expanded_input(), "see a\nb and c\nd");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: "see a\nb and c\nd".to_owned(),
+                summary: "2 pastes, 4 lines, 6 chars".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn history_literal_token_text_is_not_expanded() {
+        let mut tui = Tui::new();
+        tui.history.push("[paste #1: 2 lines, 3 chars]".to_owned());
+        tui.paste("a\nb");
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(tui.input, "[paste #1: 2 lines, 3 chars]");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::Submit("[paste #1: 2 lines, 3 chars]".to_owned())
+        );
+    }
+
+    #[test]
+    fn history_navigation_keeps_paste_blocks_for_the_stashed_draft() {
+        let mut tui = Tui::new();
+        tui.history.push("older".to_owned());
+        tui.paste("a\nb");
+        tui.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(tui.input, "older");
+        tui.paste("c\nd");
+        tui.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(tui.expanded_input(), "a\nb");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: "a\nb".to_owned(),
+                summary: "2 lines, 3 chars".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn editing_a_paste_block_is_atomic() {
+        let mut tui = Tui::new();
+        tui.paste("one\ntwo");
+        assert!(
+            tui.live_draw_sequence(80)
+                .contains("[paste #1: 2 lines, 7 chars]")
+        );
+        tui.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(tui.input.is_empty());
+        let draw = tui.live_draw_sequence(80);
+        assert!(!draw.contains("[paste"), "{draw}");
+        type_text(&mut tui, "plain");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("plain".to_owned()));
+
+        let mut tui = Tui::new();
+        type_text(&mut tui, "a ");
+        tui.paste("one\ntwo");
+        tui.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(tui.input, "a ");
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, InputAction::Submit("a ".to_owned()));
+
+        let mut tui = Tui::new();
+        tui.paste("one\ntwo");
+        tui.cursor = 0;
+        tui.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(tui.input.is_empty());
+
+        tui.paste("one\ntwo");
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(tui.input.is_empty());
+        assert!(tui.paste_blocks.is_empty());
+    }
+
+    #[test]
+    fn typing_around_a_paste_block_keeps_it_expandable() {
+        let mut tui = Tui::new();
+        type_text(&mut tui, "before ");
+        tui.paste("one\ntwo");
+        type_text(&mut tui, " after");
+        let draw = tui.live_draw_sequence(80);
+        assert!(
+            draw.contains("before [paste #1: 2 lines, 7 chars] after"),
+            "{draw}"
+        );
+        let layout = tui.live_layout(80);
+        let label_width = "[paste #1: 2 lines, 7 chars]".chars().count();
+        assert_eq!(
+            layout.cursor_column,
+            2 + "before ".len() + label_width + " after".len()
+        );
+        let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            InputAction::ConfirmPaste {
+                text: "before one\ntwo after".to_owned(),
+                summary: "2 lines, 7 chars".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inline_paste_containing_a_block_marker_becomes_a_block() {
+        let mut tui = Tui::new();
+        tui.paste("one\ntwo");
+        let marker = tui.paste_blocks[0].marker;
+        tui.paste(&format!("x{marker}y"));
+        let draw = tui.live_draw_sequence(80);
+        assert!(
+            draw.contains("[paste #1: 2 lines, 7 chars][paste #2: 1 line, 3 chars]"),
+            "{draw}"
+        );
+        assert_eq!(tui.expanded_input(), format!("one\ntwox{marker}y"));
+        tui.handle_key(key(KeyCode::Char(marker), KeyModifiers::NONE));
+        assert_eq!(tui.expanded_input(), format!("one\ntwox{marker}y{marker}"));
+        assert_eq!(tui.paste_blocks.len(), 3);
     }
 }

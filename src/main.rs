@@ -1,11 +1,12 @@
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use agent::config;
-use agent::tui::{InputAction, Tui};
+use agent::tui::{InputAction, KeyInput, Tui};
 use agent::{Agent, Options, slash};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 const HELP: &str = "\
 Usage: agent [options]
@@ -203,6 +204,7 @@ fn run() -> Result<(), String> {
     agent.update_status(&mut tui);
     agent.refresh_sessions(&mut tui);
     tui.draw_live();
+    let mut pending: VecDeque<Event> = VecDeque::new();
     let mut exit = false;
     while !exit {
         tui.tick();
@@ -212,54 +214,143 @@ fn run() -> Result<(), String> {
             agent.update_status(&mut tui);
             tui.draw_live();
         }
-        if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-            match event::read() {
-                Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                    match tui.handle_key(key) {
-                        InputAction::Submit(text) => {
-                            tui.clear_live();
-                            if text.trim_start().starts_with('/') {
-                                if !agent.handle_slash(&text, &mut tui) {
-                                    tui.print_line(&slash::help());
-                                }
-                            } else {
-                                let accent = tui.theme.accent;
-                                tui.print_styled(&format!("> {text}"), accent);
-                                tui.begin_turn();
-                                if let Err(err) = agent.run_turn(&text, &mut tui) {
-                                    tui.print_styled(&format!("error: {err}"), error_color);
-                                }
-                                tui.end_turn();
-                                if agent.quit_requested {
-                                    exit = true;
-                                }
+        let event = if let Some(event) = pending.pop_front() {
+            Some(event)
+        } else if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+            event::read().ok()
+        } else {
+            None
+        };
+        let Some(event) = event else { continue };
+        let mut submit: Option<String> = None;
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let mut deferred: Vec<Event> = Vec::new();
+                let inputs = {
+                    let mut next = || loop {
+                        if !event::poll(Duration::from_millis(25)).unwrap_or(false) {
+                            return None;
+                        }
+                        match event::read() {
+                            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                                return Some(key);
                             }
+                            Ok(Event::Key(_)) => continue,
+                            Ok(other) => {
+                                deferred.push(other);
+                                continue;
+                            }
+                            Err(_) => return None,
+                        }
+                    };
+                    agent::tui::key_input(key, &mut next)
+                };
+                pending.extend(deferred);
+                let mut inputs = inputs.into_iter().peekable();
+                while let Some(input) = inputs.next() {
+                    match input {
+                        KeyInput::Paste(mut text) => {
+                            if inputs.peek().is_none() {
+                                let (merged, deferred) = agent::tui::collect_paste(
+                                    text,
+                                    Duration::from_millis(120),
+                                    |wait| {
+                                        if event::poll(wait).unwrap_or(false) {
+                                            event::read().ok()
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                );
+                                text = merged;
+                                pending.extend(deferred);
+                            }
+                            tui.paste(&text);
                             agent.update_status(&mut tui);
                             tui.draw_live();
                         }
-                        InputAction::Cancel | InputAction::None => {
-                            agent.update_status(&mut tui);
-                            tui.draw_live();
-                        }
-                        InputAction::Browse { search, scroll_up } => {
-                            tui.browse_transcript(search, scroll_up);
-                            agent.update_status(&mut tui);
-                            tui.draw_live();
-                        }
-                        InputAction::Exit => exit = true,
+                        KeyInput::Key(key) => match apply_key(key, &mut tui, &mut agent) {
+                            InputAction::Submit(text) => {
+                                submit = Some(text);
+                                pending.extend(inputs.map(key_input_event));
+                                break;
+                            }
+                            InputAction::Exit => {
+                                exit = true;
+                                break;
+                            }
+                            _ => {}
+                        },
                     }
                 }
-                Ok(Event::Paste(text)) => {
-                    tui.insert_text(&text);
-                    tui.draw_live();
-                }
-                _ => {}
             }
+            Event::Paste(text) => {
+                tui.paste(&text);
+                agent.update_status(&mut tui);
+                tui.draw_live();
+            }
+            _ => {}
+        }
+        if let Some(text) = submit {
+            tui.clear_live();
+            if text.trim_start().starts_with('/') {
+                if !agent.handle_slash(&text, &mut tui) {
+                    tui.print_line(&slash::help());
+                }
+            } else {
+                let accent = tui.theme.accent;
+                tui.print_styled(&format!("> {text}"), accent);
+                tui.begin_turn();
+                if let Err(err) = agent.run_turn(&text, &mut tui) {
+                    tui.print_styled(&format!("error: {err}"), error_color);
+                }
+                tui.end_turn();
+                if agent.quit_requested {
+                    exit = true;
+                }
+            }
+            agent.update_status(&mut tui);
+            tui.draw_live();
         }
     }
     tui.leave();
     agent.shutdown();
     Ok(())
+}
+
+fn key_input_event(input: KeyInput) -> Event {
+    match input {
+        KeyInput::Key(key) => Event::Key(key),
+        KeyInput::Paste(text) => Event::Paste(text),
+    }
+}
+
+fn apply_key(key: KeyEvent, tui: &mut Tui, agent: &mut Agent) -> InputAction {
+    match tui.handle_key(key) {
+        InputAction::ConfirmPaste { text, summary } => {
+            let options = vec!["Send".to_owned(), "Cancel".to_owned()];
+            let message = format!("send pasted text ({summary})?");
+            if tui.choose("Paste", &message, &options) == Some(0) {
+                tui.finish_submit(text)
+            } else {
+                agent.update_status(tui);
+                tui.draw_live();
+                InputAction::None
+            }
+        }
+        InputAction::Browse { search, scroll_up } => {
+            tui.browse_transcript(search, scroll_up);
+            agent.update_status(tui);
+            tui.draw_live();
+            InputAction::None
+        }
+        InputAction::Cancel | InputAction::None => {
+            agent.update_status(tui);
+            tui.draw_live();
+            InputAction::None
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]

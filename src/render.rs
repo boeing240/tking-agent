@@ -32,38 +32,63 @@ pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&next) {
-                        break;
-                    }
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
                 }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next == '\x07' {
-                        break;
-                    }
-                    if next == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    skip_string(&mut chars);
                 }
+                Some('\n' | '\r') => {}
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\u{009b}' => skip_csi(&mut chars),
+            '\u{009d}' | '\u{0090}' | '\u{009f}' | '\u{009e}' | '\u{0098}' => {
+                skip_string(&mut chars);
             }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
+            _ => out.push(ch),
         }
     }
     out
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if ('\x40'..='\x7e').contains(&next) {
+            chars.next();
+            break;
+        }
+        if ('\x20'..='\x3f').contains(&next) {
+            chars.next();
+            continue;
+        }
+        break;
+    }
+}
+
+/// Skips an OSC/DCS/APC/PM/SOS payload up to BEL, ST (`ESC \\`) or C1 ST. A
+/// raw newline ends a malformed, unterminated string so the rest of a
+/// multiline text is kept.
+fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if next == '\n' || next == '\r' {
+            break;
+        }
+        chars.next();
+        if next == '\x07' || next == '\u{009c}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
 }
 
 pub fn visible_width(text: &str) -> usize {
@@ -896,6 +921,16 @@ mod tests {
         assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
         assert_eq!(strip_ansi("a\x1b]8;;http://x\x1b\\b"), "ab");
         assert_eq!(strip_ansi("\x1b7text"), "text");
+        assert_eq!(strip_ansi("a\x1bPpayload\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b_payload\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b^secret\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\u{009b}31mb"), "ab");
+        assert_eq!(strip_ansi("a\u{009d}0;t\u{009c}b"), "ab");
+        assert_eq!(strip_ansi("a\u{0090}payload\u{009c}b"), "ab");
+        assert_eq!(strip_ansi("line1\x1b\nline2"), "line1\nline2");
+        assert_eq!(strip_ansi("a\x1b[31\nhello"), "a\nhello");
+        assert_eq!(strip_ansi("a\u{009b}31\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1b]0;t\nb"), "a\nb");
     }
 
     #[test]
