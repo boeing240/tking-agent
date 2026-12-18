@@ -1,10 +1,10 @@
 # tking-agent: что дальше — пробелы 0.7.0 и план 0.8.0
 
-Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
+Date: 2026-12-17. Status: done — R1, R2, S1, S2, S3, U1, U2, U3, T1
 и UI pinned-input (`docs/plans/pinned-input.md`) сделаны и выпущены в 0.7.3/0.8.0
 (`v0.8.0`, `tking-agent 68d79b4`); T2 `task {category}` (`tking-agent 3579b12`)
 и T3 MCP templates/prompts, LSP symbols/rename (`tking-agent f0cb789`)
-сделаны, не выпущены; следующий `REL-0.8.0`.
+выпущены в 0.9.0 (`v0.9.0`, `tking-agent aa1f56a`); план закрыт.
 Репозиторий: `boeing240/tking-agent` (план живёт здесь, не в `tking`).
 Источник: инвентаризация `v0.7.0` (`src/*.rs`, README), бэклог
 `agent-capabilities.md` (закрыт 0.4.0–0.7.0) и свежие наблюдения.
@@ -292,9 +292,15 @@ Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
   записи, M1 строковые аргументы промпта, M2 слияние до канонизации, M3
   тест пагинации) → раунд 2 APPROVE/WATCH; evidence
   `.omo/evidence/t3-mcp-prompts-lsp-symbols-rename-code-review.md` и
-  `…-round2.md`. Долг: размеры модулей (P3-18). Релиз — отдельным шагом
-  (`REL-0.8.0`).
-- `REL-0.8.0` — bump/tag/каталог отдельным шагом.
+  `…-round2.md`. Долг: размеры модулей (P3-18). Выпущено в 0.9.0
+  (`REL-0.9.0`).
+- `REL-0.9.0` — **сделано**: `tking-agent aa1f56a` (`chore: release
+  0.9.0`, `Cargo.toml`/`Cargo.lock`/`manifest.json` 0.9.0), тег `v0.9.0`;
+  CI `50287735673` и release `50287736085` success; `agent-0.9.0.zip`
+  sha256
+  `be97d8165a79b8570d3b3fd58dcb962610f3ee219380994fcce45145df713664`
+  совпадает с `SHA256SUMS`, `agent.exe --version` — `agent 0.9.0`,
+  `manifest.json` 0.9.0; `extensions/index.json` в tking указывает на 0.9.0.
 
 Порядок: сначала P0 (R1→R2), затем сессии (S1→S2→S3, ответ на
 исходную задачу), потом TUI (U1→U2→U3, UI pinned-input), потом
