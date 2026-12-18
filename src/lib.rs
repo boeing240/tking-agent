@@ -51,7 +51,15 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 32_000;
 const DEFAULT_COMPACT_AT: f64 = 0.75;
 const MIN_COMPACT_KEEP: usize = 4;
 const NOTIFY_AFTER: Duration = Duration::from_secs(15);
-const MAX_TURN_STEPS: usize = 24;
+const NOTIFY_ERROR_CHARS: usize = 160;
+
+/// How a turn ended, so the completion notification can say what happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcome {
+    Finished,
+    Cancelled,
+    StepLimit(usize),
+}
 
 struct PendingTask {
     index: usize,
@@ -868,13 +876,14 @@ impl Agent {
         let started = Instant::now();
         let result = self.run_turn_inner(prompt, tui);
         tui.clear_phase();
-        self.notify_turn_finished(started.elapsed());
+        let body = turn_notification(&result);
+        self.notify_turn_finished(started.elapsed(), &body);
         self.update_status(tui);
         self.refresh_sessions(tui);
-        result
+        result.map(|_| ())
     }
 
-    fn notify_turn_finished(&mut self, elapsed: Duration) {
+    fn notify_turn_finished(&mut self, elapsed: Duration, body: &str) {
         let allowed = self
             .bridge
             .as_ref()
@@ -884,11 +893,11 @@ impl Agent {
             return;
         }
         if let Some(bridge) = self.bridge.as_mut() {
-            let _ = bridge.notify("tking-agent", "Turn finished");
+            let _ = bridge.notify("tking-agent", body);
         }
     }
 
-    fn run_turn_inner(&mut self, prompt: &str, tui: &mut Tui) -> Result<(), String> {
+    fn run_turn_inner(&mut self, prompt: &str, tui: &mut Tui) -> Result<TurnOutcome, String> {
         cancel::reset();
         self.reload_if_changed(tui);
         let content = quote_selection(prompt, self.selection.as_deref());
@@ -897,7 +906,23 @@ impl Agent {
         self.messages.push(user_message);
         self.maybe_compact(tui);
         let mut overflow_retried = false;
-        for _ in 0..MAX_TURN_STEPS {
+        let step_limit = self
+            .config
+            .max_turn_steps
+            .map(|steps| steps as usize)
+            .filter(|steps| *steps > 0);
+        let mut steps = 0usize;
+        loop {
+            if let Some(limit) = step_limit
+                && steps >= limit
+            {
+                tui.print_styled(
+                    &format!("stopped after {limit} steps (max_turn_steps in config)"),
+                    tui.theme.error,
+                );
+                return Ok(TurnOutcome::StepLimit(limit));
+            }
+            steps += 1;
             self.drain_background_events(tui)?;
             let mut specs = tools::specs();
             if self.plan_mode {
@@ -929,7 +954,7 @@ impl Agent {
                         Compaction::Compacted => continue,
                         Compaction::Cancelled => {
                             tui.print_line("[cancelled]");
-                            return Ok(());
+                            return Ok(TurnOutcome::Cancelled);
                         }
                         Compaction::Skipped => return Err(err),
                     }
@@ -943,7 +968,7 @@ impl Agent {
                     self.session.append(&message)?;
                     self.messages.push(message);
                 }
-                return Ok(());
+                return Ok(TurnOutcome::Cancelled);
             }
             let mut assistant = Message::assistant(text.clone());
             assistant.tool_calls = calls.clone();
@@ -969,15 +994,15 @@ impl Agent {
                             tui.print_line(
                                 "[plan mode] tell me what to add or change in the plan, then send",
                             );
-                            return Ok(());
+                            return Ok(TurnOutcome::Finished);
                         }
                         PlanChoice::Cancel => {
                             tui.print_line("[plan mode] plan not accepted; still in plan mode");
-                            return Ok(());
+                            return Ok(TurnOutcome::Finished);
                         }
                     }
                 }
-                return Ok(());
+                return Ok(TurnOutcome::Finished);
             }
             for call in &calls {
                 let (label, detail) = render::tool_call_line(&call.name, &call.arguments);
@@ -991,7 +1016,7 @@ impl Agent {
             let outcomes = self.run_calls(&calls, tui);
             if cancel::requested() {
                 tui.print_line("[cancelled]");
-                return Ok(());
+                return Ok(TurnOutcome::Cancelled);
             }
             for (call, (outcome, elapsed)) in calls.iter().zip(outcomes) {
                 render_outcome(tui, call, &outcome, elapsed);
@@ -1004,8 +1029,6 @@ impl Agent {
                 self.messages.push(message);
             }
         }
-        tui.print_line(&format!("stopped after {MAX_TURN_STEPS} steps"));
-        Ok(())
     }
 
     fn stream_step(
@@ -2242,6 +2265,23 @@ pub fn should_notify(elapsed: Duration, bridge_notify: bool) -> bool {
     bridge_notify && elapsed >= NOTIFY_AFTER
 }
 
+/// Body of the completion notification for how the turn actually ended.
+fn turn_notification(outcome: &Result<TurnOutcome, String>) -> String {
+    match outcome {
+        Ok(TurnOutcome::Finished) => "Turn finished".to_owned(),
+        Ok(TurnOutcome::Cancelled) => "Turn cancelled".to_owned(),
+        Ok(TurnOutcome::StepLimit(limit)) => format!("Paused after {limit} steps"),
+        Err(err) => {
+            let line = err.replace(['\r', '\n'], " ");
+            let mut text: String = line.chars().take(NOTIFY_ERROR_CHARS).collect();
+            if line.chars().count() > NOTIFY_ERROR_CHARS {
+                text.push('…');
+            }
+            format!("Turn failed: {text}")
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TaskArgs {
     prompt: String,
@@ -3448,6 +3488,108 @@ mod tests {
         assert!(should_notify(Duration::from_secs(16), true));
         assert!(!should_notify(Duration::from_secs(16), false));
         assert!(!should_notify(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn turn_notification_reports_the_actual_outcome() {
+        assert_eq!(
+            turn_notification(&Ok(TurnOutcome::Finished)),
+            "Turn finished"
+        );
+        assert_eq!(
+            turn_notification(&Ok(TurnOutcome::Cancelled)),
+            "Turn cancelled"
+        );
+        assert_eq!(
+            turn_notification(&Ok(TurnOutcome::StepLimit(24))),
+            "Paused after 24 steps"
+        );
+        assert_eq!(
+            turn_notification(&Err("HTTP 500:\nupstream busy".to_owned())),
+            "Turn failed: HTTP 500: upstream busy"
+        );
+        let long = turn_notification(&Err("x".repeat(500)));
+        assert!(long.ends_with('…'), "{long}");
+        assert_eq!(
+            long.chars().count(),
+            "Turn failed: ".len() + NOTIFY_ERROR_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn notify_turn_finished_sends_the_outcome_body_through_the_bridge() {
+        let root = workspace_root("notify-outcome");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut bridge = recording_bridge(calls.clone());
+        bridge.permissions.push("notify".to_owned());
+        let mut agent = test_agent(&root, Some(bridge));
+        agent.notify_turn_finished(Duration::from_secs(16), "Paused after 3 steps");
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            (
+                "notify".to_owned(),
+                json!({"title": "tking-agent", "body": "Paused after 3 steps"})
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tool_step_provider(steps: usize, final_text: &str) -> Arc<ScriptedProvider> {
+        let mut turns: Vec<Vec<StreamEvent>> = (0..steps)
+            .map(|index| {
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: format!("call-{index}"),
+                        name: "read".to_owned(),
+                        arguments: json!({"path": "src/main.rs"}).to_string(),
+                    }),
+                    StreamEvent::Done,
+                ]
+            })
+            .collect();
+        turns.push(vec![
+            StreamEvent::Text(final_text.to_owned()),
+            StreamEvent::Done,
+        ]);
+        Arc::new(ScriptedProvider {
+            turns: Mutex::new(turns),
+            delay: Duration::ZERO,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn turns_are_not_capped_at_twenty_four_steps() {
+        let root = workspace_root("unbounded-turn");
+        let mut agent = test_agent(&root, None);
+        let provider = tool_step_provider(30, "all done");
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        let outcome = agent.run_turn_inner("work", &mut tui).unwrap();
+        assert_eq!(outcome, TurnOutcome::Finished);
+        assert_eq!(provider.requests.lock().unwrap().len(), 31);
+        assert_eq!(agent.messages.last().unwrap().content, "all done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_max_turn_steps_stops_the_turn_and_reports_the_limit() {
+        let root = workspace_root("limited-turn");
+        let mut agent = test_agent(&root, None);
+        agent.config.max_turn_steps = Some(2);
+        let provider = tool_step_provider(5, "never reached");
+        agent.provider = provider.clone();
+        let mut tui = Tui::new();
+        let outcome = agent.run_turn_inner("work", &mut tui).unwrap();
+        assert_eq!(outcome, TurnOutcome::StepLimit(2));
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(
+            agent
+                .messages
+                .iter()
+                .all(|message| message.content != "never reached")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

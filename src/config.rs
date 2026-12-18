@@ -123,6 +123,8 @@ pub struct Config {
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
+    pub max_turn_steps: Option<u32>,
+    #[serde(default)]
     pub compact_at: Option<f64>,
     #[serde(default = "default_shell_timeout_ms")]
     pub shell_timeout_ms: u64,
@@ -175,6 +177,7 @@ impl Default for Config {
             lsp_servers: Vec::new(),
             cost: HashMap::new(),
             max_tokens: None,
+            max_turn_steps: None,
             compact_at: None,
             shell_timeout_ms: default_shell_timeout_ms(),
             allow_local: false,
@@ -517,6 +520,17 @@ mod tests {
         let text = serde_json::to_string(&config).unwrap();
         let parsed: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn max_turn_steps_is_optional_and_round_trips() {
+        let config: Config = serde_json::from_str(r#"{"max_turn_steps": 50}"#).unwrap();
+        assert_eq!(config.max_turn_steps, Some(50));
+        let parsed: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.max_turn_steps, None);
+        let text = serde_json::to_string(&config).unwrap();
+        let again: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(again, config);
     }
 
     #[test]
