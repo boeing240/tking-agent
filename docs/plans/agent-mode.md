@@ -1,6 +1,6 @@
 # tking-agent: companion к плану `tking/docs/plans/agent-mode.md`
 
-Date: 2026-12-18. Status: **in progress** (A1 done; A2 next).
+Date: 2026-12-18. Status: **in progress** (A1 done, выпущен 0.10.0; A2 next).
 План tking-части: `tking/docs/plans/agent-mode.md`.
 
 Решения (утверждены): bridge API = **2**; fullscreen через
@@ -10,7 +10,7 @@ Date: 2026-12-18. Status: **in progress** (A1 done; A2 next).
 
 ## Атомарные пункты (по плану tking)
 
-**A1 (1B-4, tking-agent 0.10.0) вЂ” done.**
+**A1 (1B-4, tking-agent 0.10.0) вЂ” done, выпущен `v0.10.0`.**
 - `src/bridge.rs::hello`: `"api": 2`.
 - `src/agent.rs`/`src/tui`: метод `Agent::request_fullscreen(&mut self)`:
   если `bridge.has_permission("workspace")` -> `workspace.zoom { on: true }`
@@ -20,6 +20,12 @@ Date: 2026-12-18. Status: **in progress** (A1 done; A2 next).
 - `manifest.json`/`README` -> `api: 2`, `min_tking: 0.13.0`, версия 0.10.0.
 - Тесты: fake Bridge ловит `workspace.zoom`/`workspace.open` с
   `fullscreen: true`; `--fullscreen` без bridge — no-op сообщение.
+
+- Релиз 1.5: `tking-agent a490b09` (`chore: release 0.10.0`, Cargo.toml/lock и
+  manifest.json 0.10.0), тег `v0.10.0`; CI `50360157692` и release
+  `50360697495` success; `agent-0.10.0.zip` sha256
+  `fe46425791ce22bca11cf458488f7e1d71b7659b000d418bf739fd9a0ee96923`;
+  `extensions/index.json` в tking указывает на 0.10.0 (tking `v0.13.0`).
 
 **A2 (2A-5, tking-agent 0.11.0).** Режим `--agent-mode`:
 - Новый `src/frontend.rs`: trait
