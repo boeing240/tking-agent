@@ -2,7 +2,8 @@
 
 Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
 и UI pinned-input (`docs/plans/pinned-input.md`) сделаны и выпущены в 0.7.3/0.8.0
-(`v0.8.0`, `tking-agent 68d79b4`); следующий T2.
+(`v0.8.0`, `tking-agent 68d79b4`); T2 `task {category}` сделан
+(`tking-agent 3579b12`, не выпущен); следующий T3.
 Репозиторий: `boeing240/tking-agent` (план живёт здесь, не в `tking`).
 Источник: инвентаризация `v0.7.0` (`src/*.rs`, README), бэклог
 `agent-capabilities.md` (закрыт 0.4.0–0.7.0) и свежие наблюдения.
@@ -232,7 +233,32 @@ Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
   APPROVE/WATCH. 284 lib + 2 bin тестов, живой ConPTY QA, CI
   `50259474973`/`50259915186`, release `50259928651`. Долги (не блокеры):
   разбить `tui.rs` (M6), свести три переноса в один (L8), L9–L12.
-- `T2` `task {category}` (P2-13).
+- `T2` `task {category}` (P2-13). — **сделано** (`tking-agent 3579b12`,
+  не выпущен): `CategoryConfig { description, provider?, profile?,
+  max_steps?, skills? }` и `Config.categories` (все поля опциональны,
+  старые конфиги валидны, hot reload подхватывает). `task` принимает
+  `category`: категория даёт провайдер/профиль по умолчанию
+  (взаимоисключимы, ошибка `category ... cannot set both`), `max_steps`
+  (0 — ошибка, >32 зажимается) и скиллы, чьи `SKILL.md` подгружаются в
+  системный промпт субагента (`skills::preload_prompt`, ошибки
+  `unknown category` / `unknown skill` / `invalid skill name` до старта
+  субагента и создания worktree). Явные `provider`/`profile`/`max_steps`
+  перекрывают категорию. `preloaded` доходит до foreground и background
+  субагентов и сохраняется в `WorkerState::set_root` при переезде в
+  worktree. Главный системный промпт перечисляет категории
+  (`Available task categories`) по имени с описанием (переводы строк
+  описания схлопываются в пробел). README обновлён. Тесты: парсинг и
+  round-trip конфига, `task_args` (`category`, `max_steps: Option`),
+  `skills::preload_prompt` (trim, unknown, invalid), `task_plan_in`
+  (приоритеты, ошибки), `system_prompt` список категорий, сквозной `task`
+  через `FixtureServer` с моделью категории, preloaded в `run`,
+  `spawn_background` и после `set_root`; 291 lib + 2 bin, fmt/clippy
+  clean; ревью APPROVE/WATCH (M1 — параметры `subagent::run`/
+  `spawn_background` сгруппировать в тип; M2 — размеры модулей P3-18;
+  L1–L5 исправлены: `valid_name` и точные ошибки скиллов, trim скиллов,
+  одна строка описания, тест фонового preloaded, убрана привязка к
+  формулировке базового промпта; evidence
+  `.omo/evidence/t2-task-category-code-review.md`).
 - `T3` MCP templates/prompts, LSP symbols/rename (P2-14).
 - `REL-0.8.0` — bump/tag/каталог отдельным шагом.
 
