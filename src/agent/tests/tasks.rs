@@ -42,6 +42,7 @@ fn background_task_start_and_finish_refresh_the_status() {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     };
     let mut tui = Tui::new();

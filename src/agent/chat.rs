@@ -405,6 +405,11 @@ impl Agent {
                 Ok(message) => tui.print_line(&message),
                 Err(err) => tui.print_line(&format!("error: {err}")),
             },
+            SlashCommand::Fullscreen => match self.request_fullscreen() {
+                Ok(true) => tui.print_line("opened a fullscreen pane"),
+                Ok(false) => tui.print_line("zoomed the agent pane (fullscreen)"),
+                Err(err) => tui.print_line(&format!("error: {err}")),
+            },
             SlashCommand::Plan => {
                 self.plan_mode = !self.plan_mode;
                 tui.print_line(if self.plan_mode {

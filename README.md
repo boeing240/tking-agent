@@ -35,6 +35,7 @@ agent --resume <id|query> # resume an exact session id or the most recent match
 agent --new               # start a new session (default; conflicts with --continue/--resume)
 agent --list              # print this project's sessions and exit
 agent --plan              # start in plan mode (read-only tools until accepted)
+agent --fullscreen        # ask tking to zoom the agent pane (TKING_FULLSCREEN=1 also works)
 agent --config <path>     # alternate config file
 agent --set-key openai    # read an API key from stdin into Windows Credential Manager
 agent --delete-key openai # remove a stored key
@@ -135,7 +136,7 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## Slash commands
 
-`/model [provider|profile]`, `/clear`, `/compact`, `/resume [query]`, `/sessions [query]`, `/fork [id]`, `/rename <title>`, `/delete <id> [--yes]`, `/pin [id]`, `/attach`, `/open <path>`, `/panes`, `/focus <id>`, `/type <text>`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
+`/model [provider|profile]`, `/clear`, `/compact`, `/resume [query]`, `/sessions [query]`, `/fork [id]`, `/rename <title>`, `/delete <id> [--yes]`, `/pin [id]`, `/attach`, `/open <path>`, `/panes`, `/focus <id>`, `/type <text>`, `/fullscreen`, `/plan`, `/remember text`, `/todos`, `/usage`, `/help`.
 
 Custom commands: `%APPDATA%\tking-agent\commands\<name>.md` is available as `/name [args]` (names are lowercased and may contain letters, digits, `-` and `_`); the whole file body is sent to the model as the prompt with `$ARGUMENTS` replaced by the text typed after the name, and a first `# heading` line is also used as the completion and `/help` description. Custom commands appear in `/`-completion and `/help`; a file whose name matches a built-in command is ignored.
 

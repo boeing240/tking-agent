@@ -106,6 +106,47 @@ fn open_command_resolves_paths_relative_to_root() {
 }
 
 #[test]
+fn fullscreen_command_zooms_the_attached_pane_or_opens_one() {
+    let root = workspace_root("workspace-fullscreen");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut bridge = recording_bridge(calls.clone());
+    bridge.pane = 12;
+    let mut agent = test_agent(&root, Some(bridge));
+    let mut tui = Tui::new();
+
+    assert!(agent.handle_slash("/fullscreen", &mut tui));
+    assert_eq!(
+        calls.lock().unwrap().last().unwrap(),
+        &("workspace.zoom".to_owned(), json!({"on": true}))
+    );
+    assert!(!agent.request_fullscreen().unwrap());
+
+    // No pane attached (e.g. a one-shot run outside a pane): opens a new
+    // fullscreen pane at the targeted shell's cwd.
+    agent.bridge.as_mut().unwrap().pane = 0;
+    assert!(agent.request_fullscreen().unwrap());
+    assert_eq!(
+        calls.lock().unwrap().last().unwrap(),
+        &(
+            "workspace.open".to_owned(),
+            json!({"cwd": "C:\\Work", "fullscreen": true})
+        )
+    );
+
+    // Without a bridge the command prints an error instead of panicking.
+    agent.bridge = None;
+    assert!(agent.handle_slash("/fullscreen", &mut tui));
+    assert!(
+        agent
+            .request_fullscreen()
+            .unwrap_err()
+            .contains("no tking bridge")
+    );
+    let _ = std::fs::remove_dir_all(crate::config::sessions_dir(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn panes_and_focus_commands_call_the_bridge() {
     let root = workspace_root("workspace-panes");
     let calls = Arc::new(Mutex::new(Vec::new()));

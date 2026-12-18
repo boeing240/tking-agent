@@ -315,6 +315,7 @@ fn reload_recreates_the_provider_when_the_active_profile_changes() {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     };
     assert_eq!(agent.provider.model(), "small-model");

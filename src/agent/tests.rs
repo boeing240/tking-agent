@@ -63,6 +63,7 @@ fn test_agent(root: &Path, bridge: Option<Bridge>) -> Agent {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     }
 }
@@ -120,7 +121,13 @@ fn recording_bridge(calls: Arc<Mutex<Vec<(String, Value)>>>) -> Bridge {
                     {"pane": 4, "tab": 0, "focused": false, "title": null, "cwd": "C:\\Other"}
                 ]
             }),
+            "context.pane" => {
+                json!({"pane": params.get("pane").cloned().unwrap_or(json!(3)), "cwd": "C:\\Work"})
+            }
             "workspace.open" => json!({"pane": 9}),
+            "workspace.zoom" => {
+                json!({"pane": params.get("pane").cloned().unwrap_or(json!(3)), "zoomed": params["on"]})
+            }
             "workspace.focus" => json!({"pane": params["pane"]}),
             "pane.type" => json!({"pane": 3}),
             _ => Value::Null,

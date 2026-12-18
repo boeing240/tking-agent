@@ -70,7 +70,7 @@ impl Bridge {
 
     fn hello(&mut self) -> Result<(), String> {
         let token = std::env::var("TKING_BRIDGE_TOKEN").unwrap_or_default();
-        let result = self.request("hello", json!({"token": token, "api": 1}))?;
+        let result = self.request("hello", json!({"token": token, "api": 2}))?;
         self.surface_id = result["surface"]["id"]
             .as_str()
             .unwrap_or_default()
@@ -231,17 +231,69 @@ impl Bridge {
     }
 
     pub fn workspace_open(&mut self, cwd: Option<&str>) -> Result<u64, String> {
+        self.workspace_open_with(cwd, false)
+    }
+
+    /// Opens a new pane at `cwd`; `fullscreen` asks tking to zoom it.
+    pub fn workspace_open_with(
+        &mut self,
+        cwd: Option<&str>,
+        fullscreen: bool,
+    ) -> Result<u64, String> {
         if !self.has_permission("workspace") {
             return Err("workspace permission not granted".to_owned());
         }
-        let params = match cwd {
+        let mut params = match cwd {
             Some(cwd) => json!({"cwd": cwd}),
             None => json!({}),
         };
+        if fullscreen {
+            params["fullscreen"] = json!(true);
+        }
         let result = self.request("workspace.open", params)?;
         result["pane"]
             .as_u64()
             .ok_or_else(|| "workspace.open returned no pane".to_owned())
+    }
+
+    /// Zooms (`on: true`) or un-zooms (`on: false`) a pane; without `pane`
+    /// the calling pane is used.
+    pub fn workspace_zoom(&mut self, pane: Option<u64>, on: bool) -> Result<(u64, bool), String> {
+        if !self.has_permission("workspace") {
+            return Err("workspace permission not granted".to_owned());
+        }
+        let mut params = json!({"on": on});
+        if let Some(pane) = pane {
+            params["pane"] = json!(pane);
+        }
+        let result = self.request("workspace.zoom", params)?;
+        match (result["pane"].as_u64(), result["zoomed"].as_bool()) {
+            (Some(pane), Some(zoomed)) => Ok((pane, zoomed)),
+            _ => Err("workspace.zoom returned no pane".to_owned()),
+        }
+    }
+
+    /// Requests fullscreen for the agent: zooms the current pane when the
+    /// bridge is attached to one, otherwise opens a fullscreen pane in the
+    /// targeted shell's directory. Returns `(pane, opened)`.
+    pub fn request_fullscreen(&mut self) -> Result<(u64, bool), String> {
+        if self.pane != 0 {
+            return self
+                .workspace_zoom(None, true)
+                .map(|(pane, _)| (pane, false));
+        }
+        let cwd = self.root_dir();
+        self.workspace_open_with(cwd.as_deref(), true)
+            .map(|pane| (pane, true))
+    }
+
+    fn root_dir(&mut self) -> Option<String> {
+        let pane = self.shell_target()?;
+        let value = self.context_pane_on(pane).ok()?;
+        value["cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned)
     }
 
     pub fn workspace_focus(&mut self, pane: u64) -> Result<u64, String> {
@@ -427,6 +479,7 @@ mod tests {
             Ok(match method {
                 "workspace.list" => json!({"focused": 2, "active_tab": 0, "panes": []}),
                 "workspace.open" => json!({"pane": 5}),
+                "workspace.zoom" => json!({"pane": 12, "zoomed": params["on"]}),
                 "workspace.focus" => json!({"pane": params["pane"]}),
                 "pane.type" => json!({"pane": 2}),
                 _ => Value::Null,
@@ -453,6 +506,89 @@ mod tests {
                 "pane.type".to_owned(),
                 json!({"text": "cargo test", "pane": 1})
             )
+        );
+    }
+
+    #[test]
+    fn fullscreen_request_zooms_the_attached_pane_or_opens_one() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let mut bridge = Bridge::fake(move |method, params| {
+            log.lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            Ok(match method {
+                "workspace.open" => json!({"pane": 9, "fullscreen": true}),
+                "workspace.zoom" => json!({"pane": 12, "zoomed": params["on"]}),
+                "workspace.list" => json!({
+                    "panes": [
+                        {"pane": 12, "tab": 0, "focused": true, "extension": "agent.agent"},
+                        {"pane": 5, "tab": 0, "focused": false, "extension": null, "cwd": "C:\\Work"}
+                    ]
+                }),
+                "context.pane" => json!({"pane": 5, "cwd": "C:\\Work"}),
+                _ => Value::Null,
+            })
+        });
+
+        // Attached to a pane: zoom that pane, no new pane.
+        bridge.pane = 12;
+        assert_eq!(bridge.request_fullscreen().unwrap(), (12, false));
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], ("workspace.zoom".to_owned(), json!({"on": true})));
+        }
+
+        // Not attached: open a fullscreen pane in the targeted shell's cwd.
+        bridge.pane = 0;
+        assert_eq!(bridge.request_fullscreen().unwrap(), (9, true));
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.last().unwrap(),
+            &(
+                "workspace.open".to_owned(),
+                json!({"cwd": "C:\\Work", "fullscreen": true})
+            )
+        );
+        assert!(calls.iter().any(|(method, _)| method == "workspace.list"));
+    }
+
+    #[test]
+    fn workspace_zoom_sends_pane_and_on_and_reads_the_reply() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let mut bridge = Bridge::fake(move |method, params| {
+            log.lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            Ok(
+                json!({"pane": params.get("pane").cloned().unwrap_or(json!(12)), "zoomed": params["on"]}),
+            )
+        });
+        assert_eq!(bridge.workspace_zoom(None, true).unwrap(), (12, true));
+        assert_eq!(bridge.workspace_zoom(Some(4), false).unwrap(), (4, false));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0], ("workspace.zoom".to_owned(), json!({"on": true})));
+        assert_eq!(
+            calls[1],
+            ("workspace.zoom".to_owned(), json!({"on": false, "pane": 4}))
+        );
+        drop(calls);
+
+        let mut bridge = Bridge::fake(|_, _| Ok(json!({"zoomed": true})));
+        assert!(
+            bridge
+                .workspace_zoom(None, true)
+                .unwrap_err()
+                .contains("workspace.zoom returned no pane")
+        );
+        bridge.permissions.clear();
+        assert!(
+            bridge
+                .workspace_zoom(None, true)
+                .unwrap_err()
+                .contains("workspace permission")
         );
     }
 

@@ -50,6 +50,7 @@ pub struct Options {
     pub continue_session: bool,
     pub resume: Option<String>,
     pub plan_mode: bool,
+    pub fullscreen: bool,
 }
 
 fn root_with_cwd(root: PathBuf, value: &Value) -> PathBuf {
@@ -95,6 +96,9 @@ pub struct Agent {
     pub context: Value,
     pub selection: Option<String>,
     pub quit_requested: bool,
+    /// Result of the --fullscreen / TKING_FULLSCREEN=1 request made at
+    /// startup: Some(Ok(opened)) or the error to show once the UI is up.
+    pub startup_fullscreen: Option<Result<bool, String>>,
     session_allow: HashSet<String>,
 }
 
@@ -166,11 +170,25 @@ impl Agent {
             context,
             selection,
             quit_requested: false,
+            startup_fullscreen: None,
             session_allow: HashSet::new(),
         };
         agent.mcp.list_tools();
         debug_log("mcp tools listed");
+        if options.fullscreen {
+            agent.startup_fullscreen = Some(agent.request_fullscreen());
+        }
         Ok(agent)
+    }
+
+    /// Asks tking for fullscreen: zooms the agent's pane, or opens a
+    /// fullscreen pane when the bridge has no pane. Returns whether a new
+    /// pane was opened. Fails without a tking bridge.
+    pub fn request_fullscreen(&mut self) -> Result<bool, String> {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return Err("no tking bridge (run the agent inside tking)".to_owned());
+        };
+        bridge.request_fullscreen().map(|(_, opened)| opened)
     }
 
     pub fn reload_if_changed(&mut self, tui: &mut Tui) -> bool {

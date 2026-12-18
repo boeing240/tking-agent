@@ -17,6 +17,7 @@ Options:
       --new               start a new session (default)
       --list              list this project's sessions and exit
       --plan              start in plan mode (read-only tools until accepted)
+      --fullscreen        ask tking to zoom the agent pane at startup
       --config <path>     use a config file instead of %APPDATA%\\tking-agent\\config.json
       --set-key <name>    read an API key from stdin and store it in Windows Credential Manager
       --delete-key <name> remove a stored API key
@@ -32,6 +33,7 @@ struct ParsedArgs {
     resume: Option<String>,
     new_session: bool,
     plan_mode: bool,
+    fullscreen: bool,
     list_sessions: bool,
     once: Option<String>,
     set_key: Option<String>,
@@ -47,6 +49,7 @@ impl ParsedArgs {
             continue_session: self.continue_session,
             resume: self.resume.clone(),
             plan_mode: self.plan_mode,
+            fullscreen: self.fullscreen,
         }
     }
 }
@@ -61,6 +64,7 @@ fn parse_args<I: Iterator<Item = String>>(
         resume: None,
         new_session: false,
         plan_mode: false,
+        fullscreen: fullscreen_from_env(),
         list_sessions: false,
         once: None,
         set_key: None,
@@ -85,6 +89,7 @@ fn parse_args<I: Iterator<Item = String>>(
             "--new" => parsed.new_session = true,
             "--list" => parsed.list_sessions = true,
             "--plan" => parsed.plan_mode = true,
+            "--fullscreen" => parsed.fullscreen = true,
             "--config" => {
                 let path = args
                     .next()
@@ -113,6 +118,16 @@ fn parse_args<I: Iterator<Item = String>>(
         }
     }
     Ok(parsed)
+}
+
+/// `TKING_FULLSCREEN=1` (or `true`/`yes`/`on`) starts in fullscreen like `--fullscreen`.
+fn fullscreen_from_env() -> bool {
+    std::env::var("TKING_FULLSCREEN").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn validate_args(parsed: &ParsedArgs) -> Result<(), String> {
@@ -185,6 +200,7 @@ fn run() -> Result<(), String> {
     agent::debug_log("agent constructed");
     if let Some(prompt) = parsed.once {
         let mut tui = Tui::new();
+        report_fullscreen(&mut agent, &mut tui);
         agent.attach_context();
         agent.update_status(&mut tui);
         agent.refresh_sessions(&mut tui);
@@ -201,6 +217,7 @@ fn run() -> Result<(), String> {
     agent::debug_log("tui entered");
     tui.print_styled(&agent::welcome(&agent), accent);
     agent::debug_log("welcome printed");
+    report_fullscreen(&mut agent, &mut tui);
     agent.update_status(&mut tui);
     agent.refresh_sessions(&mut tui);
     tui.draw_live();
@@ -320,6 +337,26 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `--fullscreen` / `TKING_FULLSCREEN=1`: the request was already sent at
+/// startup by `Agent::new`; show its failure once the UI is up.
+fn report_fullscreen(agent: &mut Agent, tui: &mut Tui) {
+    let Some(outcome) = agent.startup_fullscreen.take() else {
+        return;
+    };
+    match outcome {
+        Ok(true) => debug_note("fullscreen: opened a new pane"),
+        Ok(false) => debug_note("fullscreen: zoomed the current pane"),
+        Err(err) => {
+            let color = tui.theme.error;
+            tui.print_styled(&format!("fullscreen: {err}"), color);
+        }
+    }
+}
+
+fn debug_note(message: &str) {
+    agent::debug_log(message);
+}
+
 fn key_input_event(input: KeyInput) -> Event {
     match input {
         KeyInput::Key(key) => Event::Key(key),
@@ -376,6 +413,11 @@ mod tests {
 
         let parsed = parse(&["--new"]).unwrap();
         assert!(parsed.new_session);
+        assert!(validate_args(&parsed).is_ok());
+
+        let parsed = parse(&["--fullscreen"]).unwrap();
+        assert!(parsed.fullscreen);
+        assert!(parsed.options().fullscreen);
         assert!(validate_args(&parsed).is_ok());
 
         let parsed = parse(&["--list"]).unwrap();

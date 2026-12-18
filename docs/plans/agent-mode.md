@@ -1,6 +1,6 @@
 # tking-agent: companion к плану `tking/docs/plans/agent-mode.md`
 
-Date: 2026-12-18. Status: **approved**, not started.
+Date: 2026-12-18. Status: **in progress** (A1 done; A2 next).
 План tking-части: `tking/docs/plans/agent-mode.md`.
 
 Решения (утверждены): bridge API = **2**; fullscreen через
@@ -10,7 +10,7 @@ Date: 2026-12-18. Status: **approved**, not started.
 
 ## Атомарные пункты (по плану tking)
 
-**A1 (1B-4, tking-agent 0.10.0).**
+**A1 (1B-4, tking-agent 0.10.0) вЂ” done.**
 - `src/bridge.rs::hello`: `"api": 2`.
 - `src/agent.rs`/`src/tui`: метод `Agent::request_fullscreen(&mut self)`:
   если `bridge.has_permission("workspace")` -> `workspace.zoom { on: true }`

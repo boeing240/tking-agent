@@ -102,6 +102,7 @@ pub enum SlashCommand {
     Panes,
     Focus(Option<String>),
     Type(Option<String>),
+    Fullscreen,
     Plan,
     Remember(String),
     Todos,
@@ -204,6 +205,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         group: "Workspace",
     },
     CommandInfo {
+        name: "fullscreen",
+        args: "",
+        description: "zoom the agent pane (fullscreen)",
+        group: "Workspace",
+    },
+    CommandInfo {
         name: "plan",
         args: "",
         description: "toggle plan mode",
@@ -262,6 +269,7 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "panes" => SlashCommand::Panes,
         "focus" => SlashCommand::Focus(argument),
         "type" => SlashCommand::Type(argument),
+        "fullscreen" => SlashCommand::Fullscreen,
         "plan" => SlashCommand::Plan,
         "remember" => SlashCommand::Remember(argument.unwrap_or_default()),
         "todos" => SlashCommand::Todos,
@@ -369,6 +377,7 @@ mod tests {
             parse("/type echo hello world"),
             Some(SlashCommand::Type(Some("echo hello world".to_owned())))
         );
+        assert_eq!(parse("/fullscreen"), Some(SlashCommand::Fullscreen));
         assert_eq!(parse("plain text"), None);
         assert_eq!(
             parse("/what"),

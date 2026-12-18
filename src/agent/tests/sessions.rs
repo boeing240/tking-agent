@@ -48,6 +48,7 @@ fn resume_exact_id_loads_and_missing_query_leaves_the_session() {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     };
     let mut tui = Tui::new();
@@ -108,6 +109,7 @@ fn rename_pin_and_delete_slash_commands_manage_session_metadata() {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     };
     let mut tui = Tui::new();
@@ -242,6 +244,7 @@ fn fork_command_branches_current_or_named_session() {
         context: Value::Null,
         selection: None,
         quit_requested: false,
+        startup_fullscreen: None,
         session_allow: HashSet::new(),
     };
     let mut tui = Tui::new();
