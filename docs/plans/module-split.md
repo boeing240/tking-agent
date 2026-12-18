@@ -248,9 +248,19 @@ L9 — `clamp_transcript_to_region(&mut self, layout: &FrameLayout)` в
 - Документация: отметить пункт в этом плане, обновить `docs/state.md`
   (< 10 КБ) и `docs/history.md` в `tking`, закоммитить и запушить оба
   репозитория.
-
 ## Вне рамок
 
 - Поведенческие фиксы L10–L12 из ревью pinned-input.
-- T2 M1 (тип для параметров `subagent::run`/`spawn_background`).
 - Новые фичи и новый бэклог-план; изменения `tking` кроме docs.
+
+## Закрытый долг после плана
+
+- T2 M1 (тип для параметров `subagent::run`/`spawn_background`) —
+  сделано (2026-12-18, `tking-agent`, не выпущен): `subagent::SubagentRequest`
+  (поля `prompt`, `provider`, `config`, `root`, `max_steps`, `preloaded`)
+  принимают `subagent::run(request)` и
+  `subagent::spawn_background(request, worktree)`; вызовы в
+  `agent/turn.rs` и тестах переведены на именованные поля. `cargo fmt
+  --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (294 lib + 2 bin passed; 5 `tui::tests` падают и на базовом коммите —
+  env ANSI, не связаны).

@@ -364,13 +364,15 @@ impl Agent {
                                             if task.background {
                                                 let started = Instant::now();
                                                 let handle = subagent::spawn_background(
-                                                    task.prompt,
-                                                    provider,
-                                                    self.config.clone(),
-                                                    root,
-                                                    max_steps,
+                                                    subagent::SubagentRequest {
+                                                        prompt: task.prompt,
+                                                        provider,
+                                                        config: self.config.clone(),
+                                                        root,
+                                                        max_steps,
+                                                        preloaded,
+                                                    },
                                                     worktree,
-                                                    preloaded,
                                                 );
                                                 let id = self.background.register_agent(handle);
                                                 outcomes[index] = Some((
@@ -441,14 +443,14 @@ impl Agent {
                         .as_ref()
                         .map(|wt| wt.path.clone())
                         .unwrap_or(base_root);
-                    let result = subagent::run(
-                        &task.prompt,
-                        &task.provider,
-                        &config,
-                        &task_root,
-                        task.max_steps,
-                        &task.preloaded,
-                    );
+                    let result = subagent::run(subagent::SubagentRequest {
+                        prompt: task.prompt,
+                        provider: task.provider,
+                        config,
+                        root: task_root,
+                        max_steps: task.max_steps,
+                        preloaded: task.preloaded,
+                    });
                     let result = if abandoned.load(Ordering::SeqCst) || cancel::requested() {
                         Err("cancelled".to_owned())
                     } else {

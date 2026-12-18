@@ -83,18 +83,34 @@ fn agent_only_tool(name: &str) -> bool {
     )
 }
 
-pub fn run(
-    prompt: &str,
-    provider: &Arc<dyn Provider>,
-    config: &Config,
-    root: &Path,
-    max_steps: usize,
-    preloaded: &str,
-) -> Result<String, String> {
-    let mut state = WorkerState::new(root, preloaded);
-    state.messages.push(Message::user(prompt));
+/// One subagent setup: what it works on, which model runs it, and how much
+/// of the configured prompt it gets preloaded. `run` and `spawn_background`
+/// take it as a whole so a call site cannot swap two arguments of the same
+/// type without the compiler noticing.
+pub struct SubagentRequest {
+    pub prompt: String,
+    pub provider: Arc<dyn Provider>,
+    pub config: Config,
+    pub root: PathBuf,
+    pub max_steps: usize,
+    pub preloaded: String,
+}
+
+pub fn run(request: SubagentRequest) -> Result<String, String> {
+    let SubagentRequest {
+        prompt,
+        provider,
+        config,
+        root,
+        max_steps,
+        preloaded,
+    } = request;
+    let mut state = WorkerState::new(&root, &preloaded);
+    state.messages.push(Message::user(&prompt));
     let cancel = CancelToken::new(cancel::requested);
-    run_loop(&mut state, provider, config, root, max_steps, &cancel, None)
+    run_loop(
+        &mut state, &provider, &config, &root, max_steps, &cancel, None,
+    )
 }
 
 fn run_loop(
@@ -347,15 +363,15 @@ impl BackgroundAgent {
     }
 }
 
-pub fn spawn_background(
-    prompt: String,
-    provider: Arc<dyn Provider>,
-    config: Config,
-    root: PathBuf,
-    max_steps: usize,
-    worktree: Option<Worktree>,
-    preloaded: String,
-) -> BackgroundAgent {
+pub fn spawn_background(request: SubagentRequest, worktree: Option<Worktree>) -> BackgroundAgent {
+    let SubagentRequest {
+        prompt,
+        provider,
+        config,
+        root,
+        max_steps,
+        preloaded,
+    } = request;
     let shared = Arc::new(Mutex::new(AgentShared {
         status: AgentStatus::Running,
         output: String::new(),
@@ -680,14 +696,14 @@ mod tests {
             ],
         ]);
         let config = Config::default();
-        let answer = run(
-            "what is in a.txt?",
-            &provider,
-            &config,
-            &root,
-            DEFAULT_STEPS,
-            "",
-        )
+        let answer = run(SubagentRequest {
+            prompt: "what is in a.txt?".to_owned(),
+            provider: provider.clone(),
+            config: config.clone(),
+            root: root.to_path_buf(),
+            max_steps: DEFAULT_STEPS,
+            preloaded: "".to_owned(),
+        })
         .unwrap();
         assert_eq!(answer, "found hello");
         let requests = handle.requests.lock().unwrap();
@@ -723,7 +739,15 @@ mod tests {
         let config = Config::default();
         let preloaded =
             "Preloaded skills for category `reviewer`:\n\n## review\nCheck every diff.\n";
-        let answer = run("hi", &provider, &config, &root, DEFAULT_STEPS, preloaded).unwrap();
+        let answer = run(SubagentRequest {
+            prompt: "hi".to_owned(),
+            provider: provider.clone(),
+            config: config.clone(),
+            root: root.to_path_buf(),
+            max_steps: DEFAULT_STEPS,
+            preloaded: preloaded.to_owned(),
+        })
+        .unwrap();
         assert_eq!(answer, "ok");
         let requests = handle.requests.lock().unwrap();
         let system = requests[0]
@@ -759,7 +783,15 @@ mod tests {
             ],
         ]);
         let config = Config::default();
-        let answer = run("write a file", &provider, &config, &root, DEFAULT_STEPS, "").unwrap();
+        let answer = run(SubagentRequest {
+            prompt: "write a file".to_owned(),
+            provider: provider.clone(),
+            config: config.clone(),
+            root: root.to_path_buf(),
+            max_steps: DEFAULT_STEPS,
+            preloaded: "".to_owned(),
+        })
+        .unwrap();
         assert_eq!(answer, "could not write");
         let requests = handle.requests.lock().unwrap();
         let tool_message = requests[1]
@@ -794,7 +826,15 @@ mod tests {
         let config = Config::default();
         assert_eq!(DEFAULT_STEPS, 8);
         assert_eq!(MAX_STEPS, 32);
-        let answer = run("keep reading", &provider, &config, &root, 2, "").unwrap();
+        let answer = run(SubagentRequest {
+            prompt: "keep reading".to_owned(),
+            provider: provider.clone(),
+            config: config.clone(),
+            root: root.to_path_buf(),
+            max_steps: 2,
+            preloaded: "".to_owned(),
+        })
+        .unwrap();
         assert_eq!(answer, "subagent stopped after 2 steps");
         assert_eq!(handle.requests.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
@@ -812,7 +852,15 @@ mod tests {
             .collect();
         let (provider, handle) = scripted(turns);
         let config = Config::default();
-        let answer = run("keep reading", &provider, &config, &root, 100, "").unwrap();
+        let answer = run(SubagentRequest {
+            prompt: "keep reading".to_owned(),
+            provider: provider.clone(),
+            config: config.clone(),
+            root: root.to_path_buf(),
+            max_steps: 100,
+            preloaded: "".to_owned(),
+        })
+        .unwrap();
         assert_eq!(answer, "subagent stopped after 32 steps");
         assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS);
         let _ = std::fs::remove_dir_all(&root);
@@ -848,13 +896,15 @@ mod tests {
             StreamEvent::Done,
         ]]);
         let agent = spawn_background(
-            "say hi".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "say hi".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             None,
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -881,13 +931,15 @@ mod tests {
         let preloaded =
             "Preloaded skills for category `reviewer`:\n\n## review\nCheck every diff.\n";
         let agent = spawn_background(
-            "say hi".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "say hi".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: preloaded.to_owned(),
+            },
             None,
-            preloaded.to_owned(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -912,13 +964,15 @@ mod tests {
             vec![StreamEvent::Text("second".to_owned()), StreamEvent::Done],
         ]);
         let agent = spawn_background(
-            "start".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "start".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             None,
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -985,13 +1039,15 @@ mod tests {
             started: Arc::clone(&started),
         });
         let agent = spawn_background(
-            "long job".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "long job".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             None,
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1036,13 +1092,15 @@ mod tests {
         let long = "x".repeat(20_000);
         let (provider, _handle) = scripted(vec![vec![StreamEvent::Text(long), StreamEvent::Done]]);
         let agent = spawn_background(
-            "long job".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "long job".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             None,
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1071,13 +1129,15 @@ mod tests {
             StreamEvent::Done,
         ]]);
         let agent = spawn_background(
-            "say hi".to_owned(),
-            provider,
-            Config::default(),
-            root.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "say hi".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             None,
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1192,13 +1252,15 @@ mod tests {
         let mut config = Config::default();
         config.permissions.insert("write".to_owned(), Policy::Allow);
         let agent = spawn_background(
-            "write b".to_owned(),
-            provider,
-            config,
-            wt_path.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "write b".to_owned(),
+                provider,
+                config,
+                root: wt_path.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             Some(wt),
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1247,13 +1309,15 @@ mod tests {
             started: Arc::clone(&started),
         });
         let agent = spawn_background(
-            "long job".to_owned(),
-            provider,
-            Config::default(),
-            wt_path.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "long job".to_owned(),
+                provider,
+                config: Config::default(),
+                root: wt_path.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             Some(wt),
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1299,13 +1363,15 @@ mod tests {
             StreamEvent::Done,
         ]]);
         let agent = spawn_background(
-            "write".to_owned(),
-            provider,
-            Config::default(),
-            wt_path.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "write".to_owned(),
+                provider,
+                config: Config::default(),
+                root: wt_path.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             Some(wt),
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1373,13 +1439,15 @@ mod tests {
         let mut config = Config::default();
         config.permissions.insert("write".to_owned(), Policy::Allow);
         let agent = spawn_background(
-            "write b".to_owned(),
-            provider,
-            config,
-            first_path.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "write b".to_owned(),
+                provider,
+                config,
+                root: first_path.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             Some(wt),
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1502,13 +1570,15 @@ mod tests {
         let mut config = Config::default();
         config.permissions.insert("write".to_owned(), Policy::Allow);
         let agent = spawn_background(
-            "write b".to_owned(),
-            provider,
-            config,
-            wt_path.clone(),
-            DEFAULT_STEPS,
+            SubagentRequest {
+                prompt: "write b".to_owned(),
+                provider,
+                config,
+                root: wt_path.clone(),
+                max_steps: DEFAULT_STEPS,
+                preloaded: String::new(),
+            },
             Some(wt),
-            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
