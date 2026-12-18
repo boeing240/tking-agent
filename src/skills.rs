@@ -27,8 +27,12 @@ pub fn list_in(dir: &Path) -> Vec<SkillInfo> {
     skills
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\', ':', '.'])
+}
+
 pub fn load_in(dir: &Path, name: &str) -> Result<String, String> {
-    if name.is_empty() || name.contains(['/', '\\', ':', '.']) {
+    if !valid_name(name) {
         return Err(format!("`{name}` is not a skill name"));
     }
     let path = dir.join(name).join("SKILL.md");
@@ -41,6 +45,36 @@ pub fn list() -> Vec<SkillInfo> {
 
 pub fn load(name: &str) -> Result<String, String> {
     load_in(&skills_dir(), name)
+}
+
+/// Builds the system-prompt section for a category's preloaded skills.
+/// An empty list yields an empty string; an invalid or missing skill is an
+/// error so a broken category fails before the subagent starts.
+pub fn preload_prompt(dir: &Path, category: &str, names: &[String]) -> Result<String, String> {
+    if names.is_empty() {
+        return Ok(String::new());
+    }
+    let mut prompt = format!("Preloaded skills for category `{category}`:\n");
+    for raw in names {
+        let name = raw.trim();
+        if !valid_name(name) {
+            return Err(format!(
+                "category `{category}` has an invalid skill name `{name}`"
+            ));
+        }
+        let path = dir.join(name).join("SKILL.md");
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "category `{category}` refers to unknown skill `{name}`"
+                ));
+            }
+            Err(err) => return Err(format!("cannot read skill `{name}`: {err}")),
+        };
+        prompt.push_str(&format!("\n## {name}\n{}\n", content.trim_end()));
+    }
+    Ok(prompt)
 }
 
 fn parse_description(text: &str) -> String {
@@ -85,6 +119,29 @@ mod tests {
         );
         assert!(load_in(&dir, "demo").unwrap().contains("Do the thing"));
         assert!(load_in(&dir, "../x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_prompt_includes_skills_and_reports_unknown_names() {
+        let dir =
+            std::env::temp_dir().join(format!("tking-agent-skill-preload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("review")).unwrap();
+        fs::write(
+            dir.join("review").join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\n---\n\nCheck every diff.\n",
+        )
+        .unwrap();
+        assert_eq!(preload_prompt(&dir, "quick", &[]).unwrap(), "");
+        let text = preload_prompt(&dir, "reviewer", &[" review ".to_owned()]).unwrap();
+        assert!(text.starts_with("Preloaded skills for category `reviewer`:\n"));
+        assert!(text.contains("## review\n"));
+        assert!(text.contains("Check every diff."));
+        let err = preload_prompt(&dir, "reviewer", &["nope".to_owned()]).unwrap_err();
+        assert_eq!(err, "category `reviewer` refers to unknown skill `nope`");
+        let err = preload_prompt(&dir, "reviewer", &["../x".to_owned()]).unwrap_err();
+        assert_eq!(err, "category `reviewer` has an invalid skill name `../x`");
         let _ = fs::remove_dir_all(&dir);
     }
 }

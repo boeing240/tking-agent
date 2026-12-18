@@ -35,6 +35,22 @@ pub struct ProfileConfig {
     pub context_window: Option<u32>,
 }
 
+/// A named preset for `task` subagents: model selection, default step limit
+/// and skills preloaded into the subagent's system prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CategoryConfig {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
@@ -108,6 +124,8 @@ pub struct Config {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
+    #[serde(default)]
+    pub categories: HashMap<String, CategoryConfig>,
     #[serde(default = "default_provider_name")]
     pub default_provider: String,
     #[serde(default)]
@@ -170,6 +188,7 @@ impl Default for Config {
                 },
             ],
             profiles: HashMap::new(),
+            categories: HashMap::new(),
             default_provider: default_provider_name(),
             compact_profile: None,
             permissions: HashMap::new(),
@@ -509,6 +528,29 @@ mod tests {
             .permissions
             .insert("webfetch".to_owned(), Policy::Deny);
         assert_eq!(config.policy("webfetch"), Policy::Deny);
+    }
+
+    #[test]
+    fn categories_parse_and_round_trip() {
+        let config: Config = serde_json::from_str(
+            r#"{"categories": {"reviewer": {"description": "Reviews", "provider": "openai", "max_steps": 4, "skills": ["review"]}, "quick": {}}}"#,
+        )
+        .unwrap();
+        let reviewer = config.categories.get("reviewer").unwrap();
+        assert_eq!(reviewer.description, "Reviews");
+        assert_eq!(reviewer.provider.as_deref(), Some("openai"));
+        assert_eq!(reviewer.profile, None);
+        assert_eq!(reviewer.max_steps, Some(4));
+        assert_eq!(reviewer.skills, vec!["review".to_owned()]);
+        assert_eq!(
+            config.categories.get("quick").unwrap(),
+            &CategoryConfig::default()
+        );
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert!(default.categories.is_empty());
+        let text = serde_json::to_string(&config).unwrap();
+        let round: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(round.categories, config.categories);
     }
 
     #[test]

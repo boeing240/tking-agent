@@ -66,8 +66,15 @@ struct PendingTask {
     prompt: String,
     provider: Arc<dyn Provider>,
     max_steps: usize,
+    preloaded: String,
     started: Instant,
     worktree: Option<worktree::Worktree>,
+}
+
+struct TaskPlan {
+    provider: Arc<dyn Provider>,
+    max_steps: usize,
+    preloaded: String,
 }
 
 pub fn debug_log(message: &str) {
@@ -286,6 +293,54 @@ impl Agent {
             Some(name) if name != self.provider_name => provider::create(&self.config, name),
             _ => Ok(Arc::clone(&self.provider)),
         }
+    }
+
+    fn task_plan(&self, task: &TaskArgs) -> Result<TaskPlan, String> {
+        self.task_plan_in(task, &config::skills_dir())
+    }
+
+    /// Resolves the subagent setup for one `task` call: a configured category
+    /// supplies the default provider/profile, `max_steps` and preloaded
+    /// skills; explicit arguments win over the category.
+    fn task_plan_in(&self, task: &TaskArgs, skills_dir: &Path) -> Result<TaskPlan, String> {
+        let mut provider = task.provider.clone();
+        let mut profile = task.profile.clone();
+        let mut max_steps = task.max_steps;
+        let mut preloaded = String::new();
+        if let Some(name) = task.category.as_deref() {
+            let category = self
+                .config
+                .categories
+                .get(name)
+                .ok_or_else(|| format!("unknown category `{name}`"))?;
+            if category.provider.is_some() && category.profile.is_some() {
+                return Err(format!(
+                    "category `{name}` cannot set both `provider` and `profile`"
+                ));
+            }
+            if category.max_steps == Some(0) {
+                return Err(format!(
+                    "category `{name}` `max_steps` must be a positive integer"
+                ));
+            }
+            if provider.is_none() && profile.is_none() {
+                provider = category.provider.clone();
+                profile = category.profile.clone();
+            }
+            if max_steps.is_none() {
+                max_steps = category.max_steps;
+            }
+            preloaded = skills::preload_prompt(skills_dir, name, &category.skills)?;
+        }
+        let max_steps = max_steps
+            .unwrap_or(subagent::DEFAULT_STEPS)
+            .clamp(1, subagent::MAX_STEPS);
+        let provider = self.task_provider(provider.as_deref(), profile.as_deref())?;
+        Ok(TaskPlan {
+            provider,
+            max_steps,
+            preloaded,
+        })
     }
 
     pub fn new_session(&mut self) -> Result<(), String> {
@@ -1174,10 +1229,12 @@ impl Agent {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                         match task_args(&args) {
-                            Ok(task) => match self
-                                .task_provider(task.provider.as_deref(), task.profile.as_deref())
-                            {
-                                Ok(provider) => {
+                            Ok(task) => match self.task_plan(&task) {
+                                Ok(TaskPlan {
+                                    provider,
+                                    max_steps,
+                                    preloaded,
+                                }) => {
                                     let prepared = if task.isolate {
                                         worktree::Worktree::create_with(&self.root, task.merge).map(
                                             |wt| {
@@ -1197,8 +1254,9 @@ impl Agent {
                                                     provider,
                                                     self.config.clone(),
                                                     root,
-                                                    task.max_steps,
+                                                    max_steps,
                                                     worktree,
+                                                    preloaded,
                                                 );
                                                 let id = self.background.register_agent(handle);
                                                 outcomes[index] = Some((
@@ -1214,7 +1272,8 @@ impl Agent {
                                                     index,
                                                     prompt: task.prompt,
                                                     provider,
-                                                    max_steps: task.max_steps,
+                                                    max_steps,
+                                                    preloaded,
                                                     started: Instant::now(),
                                                     worktree,
                                                 });
@@ -1274,6 +1333,7 @@ impl Agent {
                         &config,
                         &task_root,
                         task.max_steps,
+                        &task.preloaded,
                     );
                     let result = if abandoned.load(Ordering::SeqCst) || cancel::requested() {
                         Err("cancelled".to_owned())
@@ -1991,7 +2051,7 @@ impl Agent {
              Use the available tools to inspect and change the workspace. Prefer read, glob and grep before editing.\n\
              shell: visible=true runs the command in the linked tking pane where the user sees it; background=true starts a long job; default captures output.\n\
              shell_input/shell_signal: drive an interactive command in the persistent shell (empty text polls output) and interrupt it.\n\
-             task: delegate to a subagent with its own context; background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
+             task: delegate to a subagent with its own context; category=<name> applies a configured preset (provider/profile, max_steps, preloaded skills); background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
              todo: keep a phase plan (phases: [{{name, items}}], each item {{text, status: pending|in_progress|done}}); use updates to change statuses without rewriting the list.\n\
              Keep replies concise and actionable.\n",
             self.root.display()
@@ -2011,6 +2071,24 @@ impl Agent {
             prompt.push_str("\nAvailable skills (load one with the skill tool):\n");
             for skill in skills {
                 prompt.push_str(&format!("- {}: {}\n", skill.name, skill.description));
+            }
+        }
+        if !self.config.categories.is_empty() {
+            prompt.push_str("\nAvailable task categories (task category=\"<name>\"):\n");
+            let mut categories: Vec<(&String, &config::CategoryConfig)> =
+                self.config.categories.iter().collect();
+            categories.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, category) in categories {
+                let description = category
+                    .description
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if description.is_empty() {
+                    prompt.push_str(&format!("- {name}\n"));
+                } else {
+                    prompt.push_str(&format!("- {name}: {description}\n"));
+                }
             }
         }
         let memory = memory::prompt_section(&self.root);
@@ -2301,9 +2379,10 @@ fn turn_notification(outcome: &Result<TurnOutcome, String>) -> String {
 #[derive(Debug)]
 struct TaskArgs {
     prompt: String,
+    category: Option<String>,
     provider: Option<String>,
     profile: Option<String>,
-    max_steps: usize,
+    max_steps: Option<usize>,
     background: bool,
     isolate: bool,
     merge: bool,
@@ -2318,6 +2397,14 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
     if prompt.trim().is_empty() {
         return Err("missing `prompt` argument".to_owned());
     }
+    let category = match args.get("category") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        }
+        Some(_) => return Err("`category` must be a string".to_owned()),
+    };
     let provider = match args.get("provider") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => {
@@ -2338,12 +2425,14 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
         return Err("`profile` cannot be combined with `provider`".to_owned());
     }
     let max_steps = match args.get("max_steps") {
-        None | Some(Value::Null) => subagent::DEFAULT_STEPS,
-        Some(value) => value
-            .as_u64()
-            .filter(|steps| *steps > 0)
-            .ok_or_else(|| "`max_steps` must be a positive integer".to_owned())?
-            .min(subagent::MAX_STEPS as u64) as usize,
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|steps| *steps > 0)
+                .ok_or_else(|| "`max_steps` must be a positive integer".to_owned())?
+                .min(subagent::MAX_STEPS as u64) as usize,
+        ),
     };
     let background = match args.get("background") {
         None | Some(Value::Null) => false,
@@ -2365,6 +2454,7 @@ fn task_args(args: &Value) -> Result<TaskArgs, String> {
     }
     Ok(TaskArgs {
         prompt,
+        category,
         provider,
         profile,
         max_steps,
@@ -3751,9 +3841,10 @@ mod tests {
     fn task_args_parse_optional_provider_and_max_steps() {
         let task = task_args(&json!({"prompt": "do it"})).unwrap();
         assert_eq!(task.prompt, "do it");
+        assert_eq!(task.category, None);
         assert_eq!(task.provider, None);
         assert_eq!(task.profile, None);
-        assert_eq!(task.max_steps, 8);
+        assert_eq!(task.max_steps, None);
         assert!(!task.background);
         assert!(!task.isolate);
         assert!(!task.merge);
@@ -3762,11 +3853,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(task.provider.as_deref(), Some("other"));
-        assert_eq!(task.max_steps, 3);
+        assert_eq!(task.max_steps, Some(3));
         assert!(task.background);
         let task = task_args(&json!({"prompt": "do it", "profile": " smol "})).unwrap();
         assert_eq!(task.profile.as_deref(), Some("smol"));
         assert_eq!(task.provider, None);
+        let task = task_args(&json!({"prompt": "do it", "category": " quick "})).unwrap();
+        assert_eq!(task.category.as_deref(), Some("quick"));
+        let task = task_args(&json!({"prompt": "do it", "category": "  "})).unwrap();
+        assert_eq!(task.category, None);
+        assert!(
+            task_args(&json!({"prompt": "x", "category": 3}))
+                .unwrap_err()
+                .contains("`category` must be a string")
+        );
         assert!(
             task_args(&json!({"prompt": "x", "provider": "a", "profile": "b"}))
                 .unwrap_err()
@@ -3787,7 +3887,7 @@ mod tests {
         let task =
             task_args(&json!({"prompt": "do it", "provider": "  ", "max_steps": 100})).unwrap();
         assert_eq!(task.provider, None);
-        assert_eq!(task.max_steps, 32);
+        assert_eq!(task.max_steps, Some(32));
         assert!(
             task_args(&json!({"prompt": "  "}))
                 .unwrap_err()
@@ -3828,6 +3928,209 @@ mod tests {
                 .unwrap_err()
                 .contains("`merge` requires `isolate: true`")
         );
+    }
+
+    #[test]
+    fn task_category_resolves_provider_steps_and_skills() {
+        let root =
+            std::env::temp_dir().join(format!("tking-agent-task-category-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let skills_dir = root.join("skills");
+        std::fs::create_dir_all(skills_dir.join("review")).unwrap();
+        std::fs::write(
+            skills_dir.join("review").join("SKILL.md"),
+            "---\nname: review\ndescription: Review code\n---\n\nCheck every diff.\n",
+        )
+        .unwrap();
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        agent.config.profiles.insert(
+            "smol".to_owned(),
+            config::ProfileConfig {
+                provider: "other".to_owned(),
+                model: Some("smol-model".to_owned()),
+                context_window: None,
+            },
+        );
+        agent.config.categories.insert(
+            "reviewer".to_owned(),
+            config::CategoryConfig {
+                description: "Reviews changes".to_owned(),
+                provider: Some("other".to_owned()),
+                profile: None,
+                max_steps: Some(4),
+                skills: vec!["review".to_owned()],
+            },
+        );
+        let task = task_args(&json!({"prompt": "review it", "category": " reviewer "})).unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.provider.name(), "other");
+        assert_eq!(plan.provider.model(), "other-model");
+        assert_eq!(plan.max_steps, 4);
+        assert!(
+            plan.preloaded
+                .contains("Preloaded skills for category `reviewer`")
+        );
+        assert!(plan.preloaded.contains("Check every diff."));
+
+        let task = task_args(&json!({
+            "prompt": "review it",
+            "category": "reviewer",
+            "profile": "smol",
+            "max_steps": 2
+        }))
+        .unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.provider.name(), "other");
+        assert_eq!(plan.provider.model(), "smol-model");
+        assert_eq!(plan.max_steps, 2);
+
+        let task = task_args(&json!({
+            "prompt": "review it",
+            "category": "reviewer",
+            "provider": "local"
+        }))
+        .unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.provider.name(), "local");
+        assert_eq!(plan.provider.model(), "local-model");
+
+        let task = task_args(&json!({"prompt": "do it"})).unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.provider.name(), "local");
+        assert_eq!(plan.max_steps, 8);
+        assert!(plan.preloaded.is_empty());
+
+        let task = task_args(&json!({"prompt": "x", "category": "nope"})).unwrap();
+        assert_eq!(
+            agent.task_plan_in(&task, &skills_dir).err().unwrap(),
+            "unknown category `nope`"
+        );
+        agent.config.categories.insert(
+            "broken".to_owned(),
+            config::CategoryConfig {
+                provider: Some("other".to_owned()),
+                profile: Some("smol".to_owned()),
+                ..Default::default()
+            },
+        );
+        let task = task_args(&json!({"prompt": "x", "category": "broken"})).unwrap();
+        assert!(
+            agent
+                .task_plan_in(&task, &skills_dir)
+                .err()
+                .unwrap()
+                .contains("cannot set both `provider` and `profile`")
+        );
+        agent.config.categories.insert(
+            "zero".to_owned(),
+            config::CategoryConfig {
+                max_steps: Some(0),
+                ..Default::default()
+            },
+        );
+        let task = task_args(&json!({"prompt": "x", "category": "zero"})).unwrap();
+        assert!(
+            agent
+                .task_plan_in(&task, &skills_dir)
+                .err()
+                .unwrap()
+                .contains("`max_steps` must be a positive integer")
+        );
+        agent.config.categories.insert(
+            "missing-skill".to_owned(),
+            config::CategoryConfig {
+                skills: vec!["ghost".to_owned()],
+                ..Default::default()
+            },
+        );
+        let task = task_args(&json!({"prompt": "x", "category": "missing-skill"})).unwrap();
+        assert_eq!(
+            agent.task_plan_in(&task, &skills_dir).err().unwrap(),
+            "category `missing-skill` refers to unknown skill `ghost`"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_prompt_lists_configured_categories() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-task-category-prompt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = test_agent(&root, None);
+        assert!(!agent.system_prompt().contains("Available task categories"));
+        agent.config.categories.insert(
+            "slow".to_owned(),
+            config::CategoryConfig {
+                description: "Deep analysis".to_owned(),
+                ..Default::default()
+            },
+        );
+        agent
+            .config
+            .categories
+            .insert("quick".to_owned(), config::CategoryConfig::default());
+        let prompt = agent.system_prompt();
+        let quick = prompt.find("- quick\n").unwrap();
+        let slow = prompt.find("- slow: Deep analysis\n").unwrap();
+        assert!(quick < slow);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_call_applies_category_provider_and_model() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-task-category-call-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let server = crate::provider::tests::serve_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from category\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let mut agent = test_agent(&root, None);
+        agent.config.providers.push(config::ProviderConfig {
+            name: "other".to_owned(),
+            kind: config::ProviderKind::Openai,
+            base_url: format!("http://127.0.0.1:{}", server.port),
+            model: "other-model".to_owned(),
+            context_window: None,
+        });
+        agent.config.categories.insert(
+            "quick".to_owned(),
+            config::CategoryConfig {
+                provider: Some("other".to_owned()),
+                max_steps: Some(2),
+                ..Default::default()
+            },
+        );
+        agent
+            .config
+            .permissions
+            .insert("task".to_owned(), Policy::Allow);
+        agent.permissions = PermissionEngine::new(agent.config.clone());
+        let mut tui = Tui::new();
+        let call = ToolCall {
+            id: "t1".to_owned(),
+            name: "task".to_owned(),
+            arguments: json!({"prompt": "say hi", "category": "quick"}).to_string(),
+        };
+        let outcomes = agent.run_calls(&[call], &mut tui);
+        assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+        assert_eq!(outcomes[0].0.content, "from category");
+        let captured = server.captured.lock().unwrap().clone();
+        assert!(captured.contains("\"model\":\"other-model\""), "{captured}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

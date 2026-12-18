@@ -23,18 +23,20 @@ struct WorkerState {
     todos: Vec<TodoItem>,
     background: BackgroundTasks,
     shell: PersistentShell,
+    preloaded: String,
 }
 
 impl WorkerState {
-    fn new(root: &Path) -> WorkerState {
+    fn new(root: &Path, preloaded: &str) -> WorkerState {
         let mut specs = tools::specs();
         specs.retain(|spec| !agent_only_tool(&spec.name));
         WorkerState {
-            messages: vec![Message::system(system_prompt(root))],
+            messages: vec![Message::system(system_prompt(root, preloaded))],
             specs,
             todos: Vec::new(),
             background: BackgroundTasks::default(),
             shell: PersistentShell::new(root.to_path_buf()),
+            preloaded: preloaded.to_owned(),
         }
     }
 
@@ -43,16 +45,21 @@ impl WorkerState {
         if let Some(first) = self.messages.first_mut()
             && first.role == "system"
         {
-            first.content = system_prompt(root);
+            first.content = system_prompt(root, &self.preloaded);
         }
     }
 }
 
-fn system_prompt(root: &Path) -> String {
-    format!(
+fn system_prompt(root: &Path, preloaded: &str) -> String {
+    let mut prompt = format!(
         "You are a focused subagent working in {}. Use tools to finish the task and reply with the final answer only.",
         root.display()
-    )
+    );
+    if !preloaded.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(preloaded.trim_end());
+    }
+    prompt
 }
 
 fn agent_only_tool(name: &str) -> bool {
@@ -77,8 +84,9 @@ pub fn run(
     config: &Config,
     root: &Path,
     max_steps: usize,
+    preloaded: &str,
 ) -> Result<String, String> {
-    let mut state = WorkerState::new(root);
+    let mut state = WorkerState::new(root, preloaded);
     state.messages.push(Message::user(prompt));
     let cancel = CancelToken::new(cancel::requested);
     run_loop(&mut state, provider, config, root, max_steps, &cancel, None)
@@ -341,6 +349,7 @@ pub fn spawn_background(
     root: PathBuf,
     max_steps: usize,
     worktree: Option<Worktree>,
+    preloaded: String,
 ) -> BackgroundAgent {
     let shared = Arc::new(Mutex::new(AgentShared {
         status: AgentStatus::Running,
@@ -358,7 +367,7 @@ pub fn spawn_background(
         let repo = worktree.as_ref().map(|wt| wt.repo.clone());
         let merge = worktree.as_ref().is_some_and(|wt| wt.merge_requested());
         let mut keep_branch = false;
-        let mut state = WorkerState::new(&root);
+        let mut state = WorkerState::new(&root, &preloaded);
         let mut next_prompt = Some(prompt);
         loop {
             let user_text = match next_prompt.take() {
@@ -585,7 +594,7 @@ mod tests {
 
     #[test]
     fn subagent_specs_exclude_agent_only_and_resource_tools() {
-        let state = WorkerState::new(&std::env::temp_dir());
+        let state = WorkerState::new(&std::env::temp_dir(), "");
         let names: Vec<&str> = state.specs.iter().map(|spec| spec.name.as_str()).collect();
         assert!(!names.contains(&"task"));
         assert!(!names.contains(&"lsp_diagnostics"));
@@ -667,6 +676,7 @@ mod tests {
             &config,
             &root,
             DEFAULT_STEPS,
+            "",
         )
         .unwrap();
         assert_eq!(answer, "found hello");
@@ -685,6 +695,36 @@ mod tests {
                 && spec.name != "task_send"
                 && spec.name != "task_cancel"
         }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_system_prompt_includes_preloaded_skills() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-subagent-preload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (provider, handle) = scripted(vec![vec![
+            StreamEvent::Text("ok".to_owned()),
+            StreamEvent::Done,
+        ]]);
+        let config = Config::default();
+        let preloaded =
+            "Preloaded skills for category `reviewer`:\n\n## review\nCheck every diff.\n";
+        let answer = run("hi", &provider, &config, &root, DEFAULT_STEPS, preloaded).unwrap();
+        assert_eq!(answer, "ok");
+        let requests = handle.requests.lock().unwrap();
+        let system = requests[0]
+            .messages
+            .iter()
+            .find(|message| message.role == "system")
+            .unwrap();
+        assert!(system.content.contains(preloaded.trim_end()));
+        let mut state = WorkerState::new(&root, preloaded);
+        state.set_root(&root);
+        assert!(state.messages[0].content.contains("Check every diff."));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -709,7 +749,7 @@ mod tests {
             ],
         ]);
         let config = Config::default();
-        let answer = run("write a file", &provider, &config, &root, DEFAULT_STEPS).unwrap();
+        let answer = run("write a file", &provider, &config, &root, DEFAULT_STEPS, "").unwrap();
         assert_eq!(answer, "could not write");
         let requests = handle.requests.lock().unwrap();
         let tool_message = requests[1]
@@ -744,7 +784,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(DEFAULT_STEPS, 8);
         assert_eq!(MAX_STEPS, 32);
-        let answer = run("keep reading", &provider, &config, &root, 2).unwrap();
+        let answer = run("keep reading", &provider, &config, &root, 2, "").unwrap();
         assert_eq!(answer, "subagent stopped after 2 steps");
         assert_eq!(handle.requests.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&root);
@@ -762,7 +802,7 @@ mod tests {
             .collect();
         let (provider, handle) = scripted(turns);
         let config = Config::default();
-        let answer = run("keep reading", &provider, &config, &root, 100).unwrap();
+        let answer = run("keep reading", &provider, &config, &root, 100, "").unwrap();
         assert_eq!(answer, "subagent stopped after 32 steps");
         assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS);
         let _ = std::fs::remove_dir_all(&root);
@@ -804,6 +844,7 @@ mod tests {
             root.clone(),
             DEFAULT_STEPS,
             None,
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -821,6 +862,39 @@ mod tests {
     }
 
     #[test]
+    fn background_subagent_receives_preloaded_skills() {
+        let root = background_root("bg-preload");
+        let (provider, handle) = scripted(vec![vec![
+            StreamEvent::Text("bg ok".to_owned()),
+            StreamEvent::Done,
+        ]]);
+        let preloaded =
+            "Preloaded skills for category `reviewer`:\n\n## review\nCheck every diff.\n";
+        let agent = spawn_background(
+            "say hi".to_owned(),
+            provider,
+            Config::default(),
+            root.clone(),
+            DEFAULT_STEPS,
+            None,
+            preloaded.to_owned(),
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let event = wait_event(&mut background, Duration::from_secs(5)).expect("finished event");
+        assert_eq!(event.status, "done");
+        assert_eq!(event.id, id);
+        let requests = handle.requests.lock().unwrap();
+        let system = requests[0]
+            .messages
+            .iter()
+            .find(|message| message.role == "system")
+            .unwrap();
+        assert!(system.content.contains("Check every diff."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn background_subagent_accepts_follow_up_message() {
         let root = background_root("send");
         let (provider, handle) = scripted(vec![
@@ -834,6 +908,7 @@ mod tests {
             root.clone(),
             DEFAULT_STEPS,
             None,
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -906,6 +981,7 @@ mod tests {
             root.clone(),
             DEFAULT_STEPS,
             None,
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -956,6 +1032,7 @@ mod tests {
             root.clone(),
             DEFAULT_STEPS,
             None,
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -990,6 +1067,7 @@ mod tests {
             root.clone(),
             DEFAULT_STEPS,
             None,
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1110,6 +1188,7 @@ mod tests {
             wt_path.clone(),
             DEFAULT_STEPS,
             Some(wt),
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1164,6 +1243,7 @@ mod tests {
             wt_path.clone(),
             DEFAULT_STEPS,
             Some(wt),
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1215,6 +1295,7 @@ mod tests {
             wt_path.clone(),
             DEFAULT_STEPS,
             Some(wt),
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1288,6 +1369,7 @@ mod tests {
             first_path.clone(),
             DEFAULT_STEPS,
             Some(wt),
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
@@ -1416,6 +1498,7 @@ mod tests {
             wt_path.clone(),
             DEFAULT_STEPS,
             Some(wt),
+            String::new(),
         );
         let mut background = BackgroundTasks::default();
         let id = background.register_agent(agent);
