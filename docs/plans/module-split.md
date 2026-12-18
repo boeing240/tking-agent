@@ -1,7 +1,7 @@
 # tking-agent: разбиение разросшихся модулей (P3-18)
 
-Date: 2026-12-18. Status: одобрен; P3-18a и P3-18b сделаны (2026-12-18),
-дальше P3-18c.
+Date: 2026-12-18. Status: одобрен; P3-18a, P3-18b и P3-18c сделаны (2026-12-18),
+план закрыт.
 Источник: долг P3-18 из `docs/plans/agent-0.8.md` (review M6 и L8 в
 `.omo/evidence/pinned-input-code-review-round3.md`, M2 в
 `.omo/evidence/t2-task-category-code-review.md` и L5 в
@@ -153,6 +153,13 @@ L9 — `clamp_transcript_to_region(&mut self, layout: &FrameLayout)` в
   делаем их `pub(super)`/доступ через тот же модуль).
 
 ### P3-18c — `src/lib.rs` → `src/agent.rs` + `src/agent/`
+
+Статус: сделано (2026-12-18), ревью самостоятельно (пользователь попросил не
+запускать ревьюера), findings нет — `.omo/evidence/p3-18c-self-review.md`;
+отчёт `omo-native-code-reviewer` — APPROVE/WATCH без findings
+(`.omo/evidence/p3-18c-code-review.md`). Фактические границы: тесты в 8
+файлах по темам (`chat.rs` и `prompt.rs` добавлены к 6 из плана),
+`PendingTask`/`TaskPlan` — в `task.rs`.
 
 Корень `src/lib.rs`: объявления `pub mod`, `pub use` всех нынешних
 корневых публичных имён (`Agent`, `Options`, `debug_log`, `resolve_root`,
