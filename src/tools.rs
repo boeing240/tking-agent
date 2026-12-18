@@ -2063,6 +2063,29 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "lsp_document_symbols".to_owned(),
+            description: "List the symbols (functions, types, fields) defined in a project file.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "lsp_rename".to_owned(),
+            description: "Rename the symbol at a 1-based line and character in a project file, applying the language server's edits to the affected files.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "number"},
+                    "character": {"type": "number"},
+                    "new_name": {"type": "string"}
+                },
+                "required": ["path", "line", "character", "new_name"]
+            }),
+        },
+        ToolSpec {
             name: "mcp_list_resources".to_owned(),
             description: "List the resources exposed by a configured MCP server.".to_owned(),
             parameters: json!({
@@ -2081,6 +2104,37 @@ pub fn specs() -> Vec<ToolSpec> {
                     "uri": {"type": "string"}
                 },
                 "required": ["server", "uri"]
+            }),
+        },
+        ToolSpec {
+            name: "mcp_list_resource_templates".to_owned(),
+            description: "List the resource templates exposed by a configured MCP server.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"server": {"type": "string"}},
+                "required": ["server"]
+            }),
+        },
+        ToolSpec {
+            name: "mcp_list_prompts".to_owned(),
+            description: "List the prompt templates exposed by a configured MCP server.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"server": {"type": "string"}},
+                "required": ["server"]
+            }),
+        },
+        ToolSpec {
+            name: "mcp_get_prompt".to_owned(),
+            description: "Render one prompt template (by name) from a configured MCP server; `arguments` is an object of string values.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object"}
+                },
+                "required": ["server", "name"]
             }),
         },
         ToolSpec {

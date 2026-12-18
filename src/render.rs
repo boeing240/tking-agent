@@ -560,14 +560,36 @@ pub fn tool_call_line(name: &str, args: &str) -> (String, String) {
                 signal.to_owned()
             }
         }
-        "edit" | "write" | "read" | "lsp_diagnostics" => one_line(get("path"), 80),
+        "edit" | "write" | "read" | "lsp_diagnostics" | "lsp_document_symbols" => {
+            one_line(get("path"), 80)
+        }
         "lsp_definition" | "lsp_references" | "lsp_hover" => {
             let line = value.get("line").and_then(Value::as_u64).unwrap_or(0);
             let character = value.get("character").and_then(Value::as_u64).unwrap_or(0);
             format!("{}:{line}:{character}", one_line(get("path"), 60))
         }
+        "lsp_rename" => {
+            let line = value.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let character = value.get("character").and_then(Value::as_u64).unwrap_or(0);
+            format!(
+                "{}:{line}:{character} → {}",
+                one_line(get("path"), 60),
+                one_line(get("new_name"), 40)
+            )
+        }
         "webfetch" => one_line(get("url"), 80),
-        "mcp_list_resources" => one_line(get("server"), 80),
+        "mcp_list_resources" | "mcp_list_resource_templates" | "mcp_list_prompts" => {
+            one_line(get("server"), 80)
+        }
+        "mcp_get_prompt" => {
+            let server = get("server");
+            let name = get("name");
+            if server.is_empty() {
+                one_line(name, 80)
+            } else {
+                format!("{} · {}", one_line(server, 40), one_line(name, 80))
+            }
+        }
         "mcp_read_resource" => {
             let server = get("server");
             let uri = get("uri");
@@ -1004,6 +1026,31 @@ mod tests {
                 "mcp_read_resource".to_owned(),
                 "srv · fixture://note".to_owned()
             )
+        );
+        assert_eq!(
+            tool_call_line("lsp_document_symbols", r#"{"path":"src/lib.rs"}"#),
+            ("lsp_document_symbols".to_owned(), "src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "lsp_rename",
+                r#"{"path":"src/lib.rs","line":12,"character":5,"new_name":"handle"}"#
+            ),
+            (
+                "lsp_rename".to_owned(),
+                "src/lib.rs:12:5 → handle".to_owned()
+            )
+        );
+        assert_eq!(
+            tool_call_line("mcp_list_prompts", r#"{"server":"srv"}"#),
+            ("mcp_list_prompts".to_owned(), "srv".to_owned())
+        );
+        assert_eq!(
+            tool_call_line(
+                "mcp_get_prompt",
+                r#"{"server":"srv","name":"greet","arguments":{"who":"x"}}"#
+            ),
+            ("mcp_get_prompt".to_owned(), "srv · greet".to_owned())
         );
         assert_eq!(
             tool_call_line("task_send", r#"{"task_id":3,"message":"continue"}"#),

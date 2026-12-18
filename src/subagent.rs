@@ -73,8 +73,13 @@ fn agent_only_tool(name: &str) -> bool {
             | "lsp_definition"
             | "lsp_references"
             | "lsp_hover"
+            | "lsp_document_symbols"
+            | "lsp_rename"
             | "mcp_list_resources"
             | "mcp_read_resource"
+            | "mcp_list_resource_templates"
+            | "mcp_list_prompts"
+            | "mcp_get_prompt"
     )
 }
 
@@ -601,8 +606,13 @@ mod tests {
         assert!(!names.contains(&"lsp_definition"));
         assert!(!names.contains(&"lsp_references"));
         assert!(!names.contains(&"lsp_hover"));
+        assert!(!names.contains(&"lsp_document_symbols"));
+        assert!(!names.contains(&"lsp_rename"));
         assert!(!names.contains(&"mcp_list_resources"));
         assert!(!names.contains(&"mcp_read_resource"));
+        assert!(!names.contains(&"mcp_list_resource_templates"));
+        assert!(!names.contains(&"mcp_list_prompts"));
+        assert!(!names.contains(&"mcp_get_prompt"));
         assert!(names.contains(&"read"));
     }
 

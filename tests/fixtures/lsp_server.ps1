@@ -88,6 +88,46 @@ while ($true) {
         } }
         continue
     }
+    if ($method -eq 'textDocument/documentSymbol') {
+        Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = @(
+            @{
+                name = 'main'
+                kind = 12
+                range = @{ start = @{ line = 0; character = 0 }; end = @{ line = 0; character = 12 } }
+                selectionRange = @{ start = @{ line = 0; character = 3 }; end = @{ line = 0; character = 7 } }
+                children = @(
+                    @{
+                        name = 'x'
+                        kind = 13
+                        range = @{ start = @{ line = 0; character = 8 }; end = @{ line = 0; character = 9 } }
+                        selectionRange = @{ start = @{ line = 0; character = 8 }; end = @{ line = 0; character = 9 } }
+                    }
+                )
+            },
+            @{
+                name = 'other'
+                kind = 12
+                range = @{ start = @{ line = 1; character = 0 }; end = @{ line = 1; character = 13 } }
+                selectionRange = @{ start = @{ line = 1; character = 3 }; end = @{ line = 1; character = 8 } }
+            }
+        ) }
+        continue
+    }
+    if ($method -eq 'textDocument/rename') {
+        $uri = $msg.params.textDocument.uri
+        if ([int]$msg.params.position.line -eq 9) {
+            Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = $null }
+            continue
+        }
+        $newName = $msg.params.newName
+        $changes = @{}
+        $changes[$uri] = @(
+            @{ range = @{ start = @{ line = 0; character = 3 }; end = @{ line = 0; character = 7 } }; newText = $newName },
+            @{ range = @{ start = @{ line = 1; character = 3 }; end = @{ line = 1; character = 8 } }; newText = $newName }
+        )
+        Write-Message @{ jsonrpc = '2.0'; id = $msg.id; result = @{ changes = $changes } }
+        continue
+    }
     if ($method -eq 'textDocument/didOpen' -or $method -eq 'textDocument/didChange') {
         $uri = $msg.params.textDocument.uri
         Write-Message @{

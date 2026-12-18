@@ -288,14 +288,25 @@ impl Config {
         {
             return *policy;
         }
-        if matches!(tool, "mcp_list_resources" | "mcp_read_resource")
-            && let Some(policy) = self.permissions.get("mcp")
+        if matches!(
+            tool,
+            "mcp_list_resources"
+                | "mcp_read_resource"
+                | "mcp_list_resource_templates"
+                | "mcp_list_prompts"
+                | "mcp_get_prompt"
+        ) && let Some(policy) = self.permissions.get("mcp")
         {
             return *policy;
         }
         if matches!(
             tool,
-            "lsp_diagnostics" | "lsp_definition" | "lsp_references" | "lsp_hover"
+            "lsp_diagnostics"
+                | "lsp_definition"
+                | "lsp_references"
+                | "lsp_hover"
+                | "lsp_document_symbols"
+                | "lsp_rename"
         ) && let Some(policy) = self.permissions.get("lsp")
         {
             return *policy;
@@ -306,13 +317,29 @@ impl Config {
             return *policy;
         }
         match tool {
-            "read" | "glob" | "grep" | "todo" | "skill" | "memory" | "bash_output"
-            | "task_output" | "lsp_diagnostics" | "lsp_definition" | "lsp_references"
-            | "lsp_hover" | "ask_user" | "mcp_list_resources" | "mcp_read_resource" => {
-                Policy::Allow
-            }
+            "read"
+            | "glob"
+            | "grep"
+            | "todo"
+            | "skill"
+            | "memory"
+            | "bash_output"
+            | "task_output"
+            | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
+            | "lsp_document_symbols"
+            | "ask_user"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
+            | "mcp_list_resource_templates"
+            | "mcp_list_prompts"
+            | "mcp_get_prompt" => Policy::Allow,
             "write" | "edit" | "shell" | "shell_input" | "shell_signal" | "task" | "task_send"
-            | "task_cancel" | "bash_kill" | "mcp" | "lsp" | "webfetch" => Policy::Ask,
+            | "task_cancel" | "bash_kill" | "mcp" | "lsp" | "lsp_rename" | "webfetch" => {
+                Policy::Ask
+            }
             _ => Policy::Ask,
         }
     }
@@ -492,10 +519,15 @@ mod tests {
         assert_eq!(config.policy("mcp__x__y"), Policy::Ask);
         assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
         assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
+        assert_eq!(config.policy("mcp_list_resource_templates"), Policy::Allow);
+        assert_eq!(config.policy("mcp_list_prompts"), Policy::Allow);
+        assert_eq!(config.policy("mcp_get_prompt"), Policy::Allow);
         assert_eq!(config.policy("lsp_diagnostics"), Policy::Allow);
         assert_eq!(config.policy("lsp_definition"), Policy::Allow);
         assert_eq!(config.policy("lsp_references"), Policy::Allow);
         assert_eq!(config.policy("lsp_hover"), Policy::Allow);
+        assert_eq!(config.policy("lsp_document_symbols"), Policy::Allow);
+        assert_eq!(config.policy("lsp_rename"), Policy::Ask);
         assert_eq!(config.policy("webfetch"), Policy::Ask);
         assert!(!config.allow_local);
     }
@@ -510,16 +542,25 @@ mod tests {
         assert_eq!(config.policy("mcp__srv__tool"), Policy::Allow);
         assert_eq!(config.policy("mcp_list_resources"), Policy::Allow);
         assert_eq!(config.policy("mcp_read_resource"), Policy::Allow);
+        assert_eq!(config.policy("mcp_list_resource_templates"), Policy::Allow);
+        assert_eq!(config.policy("mcp_list_prompts"), Policy::Allow);
+        assert_eq!(config.policy("mcp_get_prompt"), Policy::Allow);
         assert_eq!(config.policy("webfetch"), Policy::Allow);
         config.permissions.insert("lsp".to_owned(), Policy::Deny);
         assert_eq!(config.policy("lsp_diagnostics"), Policy::Deny);
         assert_eq!(config.policy("lsp_definition"), Policy::Deny);
         assert_eq!(config.policy("lsp_hover"), Policy::Deny);
+        assert_eq!(config.policy("lsp_document_symbols"), Policy::Deny);
+        assert_eq!(config.policy("lsp_rename"), Policy::Deny);
         config
             .permissions
             .insert("lsp_definition".to_owned(), Policy::Allow);
         assert_eq!(config.policy("lsp_definition"), Policy::Allow);
         assert_eq!(config.policy("lsp_references"), Policy::Deny);
+        config
+            .permissions
+            .insert("lsp_rename".to_owned(), Policy::Allow);
+        assert_eq!(config.policy("lsp_rename"), Policy::Allow);
         config
             .permissions
             .insert("mcp_read_resource".to_owned(), Policy::Deny);

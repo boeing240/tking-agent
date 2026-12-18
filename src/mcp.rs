@@ -135,33 +135,89 @@ impl McpManager {
         }
     }
 
-    pub fn list_resources(&mut self, server_name: &str) -> Result<String, String> {
-        let mut lines = Vec::new();
+    fn collect_pages(
+        &mut self,
+        server_name: &str,
+        method: &str,
+        field: &str,
+    ) -> Result<Vec<Value>, String> {
+        let mut items = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_RESOURCE_PAGES {
             let params = match &cursor {
                 Some(cursor) => json!({"cursor": cursor}),
                 None => json!({}),
             };
-            let value = self.request_with_reconnect(server_name, "resources/list", params)?;
-            if let Some(resources) = value["resources"].as_array() {
-                for resource in resources {
-                    lines.push(format_resource(resource));
-                }
+            let value = self.request_with_reconnect(server_name, method, params)?;
+            if let Some(list) = value[field].as_array() {
+                items.extend(list.iter().cloned());
             }
-            cursor = value["nextCursor"].as_str().map(str::to_owned);
+            cursor = value["nextCursor"]
+                .as_str()
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
             if cursor.is_none() {
                 break;
             }
         }
-        if lines.is_empty() {
-            Ok("no resources".to_owned())
-        } else {
-            Ok(web::truncate_output(
-                &lines.join("\n"),
-                web::MAX_OUTPUT_CHARS,
-            ))
+        Ok(items)
+    }
+
+    pub fn list_resources(&mut self, server_name: &str) -> Result<String, String> {
+        let resources = self.collect_pages(server_name, "resources/list", "resources")?;
+        let lines: Vec<String> = resources
+            .iter()
+            .map(|resource| format_resource(resource, "uri"))
+            .collect();
+        Ok(format_list(&lines, "no resources"))
+    }
+
+    pub fn list_resource_templates(&mut self, server_name: &str) -> Result<String, String> {
+        let templates =
+            self.collect_pages(server_name, "resources/templates/list", "resourceTemplates")?;
+        let lines: Vec<String> = templates
+            .iter()
+            .map(|template| format_resource(template, "uriTemplate"))
+            .collect();
+        Ok(format_list(&lines, "no resource templates"))
+    }
+
+    pub fn list_prompts(&mut self, server_name: &str) -> Result<String, String> {
+        let prompts = self.collect_pages(server_name, "prompts/list", "prompts")?;
+        let lines: Vec<String> = prompts.iter().map(format_prompt).collect();
+        Ok(format_list(&lines, "no prompts"))
+    }
+
+    pub fn get_prompt(
+        &mut self,
+        server_name: &str,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<String, String> {
+        let mut params = json!({"name": name});
+        if !arguments.is_null() {
+            let Some(object) = arguments.as_object() else {
+                return Err("`arguments` must be an object".to_owned());
+            };
+            for (key, value) in object {
+                if !value.is_string() {
+                    return Err(format!("prompt argument `{key}` must be a string"));
+                }
+            }
+            params["arguments"] = arguments.clone();
         }
+        let value = self.request_with_reconnect(server_name, "prompts/get", params)?;
+        let Some(messages) = value["messages"].as_array() else {
+            return Err("mcp server returned no `messages` for the prompt".to_owned());
+        };
+        if messages.is_empty() {
+            return Ok("no prompt messages".to_owned());
+        }
+        let parts: Vec<String> = messages.iter().map(format_prompt_message).collect();
+        Ok(web::truncate_output(
+            &parts.join("\n\n"),
+            web::MAX_OUTPUT_CHARS,
+        ))
     }
 
     pub fn read_resource(&mut self, server_name: &str, uri: &str) -> Result<String, String> {
@@ -340,8 +396,16 @@ fn parse_tools(server_name: &str, value: &Value) -> Vec<ToolSpec> {
     tools
 }
 
-fn format_resource(resource: &Value) -> String {
-    let uri = resource["uri"].as_str().unwrap_or("");
+fn format_list(lines: &[String], empty: &str) -> String {
+    if lines.is_empty() {
+        empty.to_owned()
+    } else {
+        web::truncate_output(&lines.join("\n"), web::MAX_OUTPUT_CHARS)
+    }
+}
+
+fn format_resource(resource: &Value, uri_key: &str) -> String {
+    let uri = resource[uri_key].as_str().unwrap_or("");
     let name = resource["name"].as_str().unwrap_or("");
     let mime = resource["mimeType"].as_str().unwrap_or("");
     let description = resource["description"].as_str().unwrap_or("");
@@ -356,6 +420,61 @@ fn format_resource(resource: &Value) -> String {
         line.push_str(&format!(": {description}"));
     }
     line
+}
+
+fn format_prompt(prompt: &Value) -> String {
+    let name = prompt["name"].as_str().unwrap_or("");
+    let description = prompt["description"].as_str().unwrap_or("");
+    let mut line = name.to_owned();
+    if !description.is_empty() {
+        line.push_str(&format!(" — {description}"));
+    }
+    if let Some(arguments) = prompt["arguments"].as_array() {
+        let rendered: Vec<String> = arguments
+            .iter()
+            .filter_map(|argument| {
+                let name = argument["name"].as_str()?;
+                if argument["required"].as_bool().unwrap_or(false) {
+                    Some(format!("{name} (required)"))
+                } else {
+                    Some(name.to_owned())
+                }
+            })
+            .collect();
+        if !rendered.is_empty() {
+            line.push_str(&format!(" (args: {})", rendered.join(", ")));
+        }
+    }
+    line
+}
+
+fn format_prompt_message(message: &Value) -> String {
+    let role = message["role"].as_str().unwrap_or("user");
+    let content = &message["content"];
+    let body = match content["type"].as_str() {
+        Some("text") => content["text"].as_str().unwrap_or_default().to_owned(),
+        Some("image" | "audio") => format!(
+            "[{} {}: {} base64 chars]",
+            content["type"].as_str().unwrap_or("media"),
+            content["mimeType"]
+                .as_str()
+                .unwrap_or("application/octet-stream"),
+            content["data"].as_str().map(str::len).unwrap_or(0)
+        ),
+        Some("resource") => {
+            let resource = &content["resource"];
+            let uri = resource["uri"].as_str().unwrap_or("");
+            if let Some(text) = resource["text"].as_str() {
+                format!("[resource {uri}]\n{text}")
+            } else if let Some(blob) = resource["blob"].as_str() {
+                format!("[binary resource {uri}: {} base64 chars]", blob.len())
+            } else {
+                content.to_string()
+            }
+        }
+        _ => content.to_string(),
+    };
+    format!("{role}: {body}")
 }
 
 fn spawn_stdout_reader(stdout: ChildStdout, tx: Sender<String>) {
@@ -448,6 +567,50 @@ mod tests {
                 .unwrap(),
             "echo: still"
         );
+        manager.stop_all();
+    }
+
+    #[test]
+    fn lists_templates_and_prompts_and_gets_prompts() {
+        let mut manager = McpManager::new(vec![fixture()]);
+        manager.list_tools();
+        assert_eq!(
+            manager.list_resource_templates("fixture").unwrap(),
+            "fixture://item/{id} — Fixture item (text/plain): An item by id"
+        );
+        assert_eq!(
+            manager.list_prompts("fixture").unwrap(),
+            "greet — Greeting prompt (args: who (required), tone)\nplain — No arguments"
+        );
+        assert_eq!(
+            manager
+                .get_prompt("fixture", "greet", &json!({"who": "world"}))
+                .unwrap(),
+            "user: Hello, world!"
+        );
+        assert_eq!(
+            manager
+                .get_prompt("fixture", "plain", &Value::Null)
+                .unwrap(),
+            "user: plain prompt"
+        );
+        let bad_args = manager
+            .get_prompt("fixture", "greet", &json!(["world"]))
+            .unwrap_err();
+        assert!(
+            bad_args.contains("`arguments` must be an object"),
+            "{bad_args}"
+        );
+        let bad_value = manager
+            .get_prompt("fixture", "greet", &json!({"who": 7}))
+            .unwrap_err();
+        assert!(bad_value.contains("must be a string"), "{bad_value}");
+        let missing = manager
+            .get_prompt("fixture", "absent", &json!({}))
+            .unwrap_err();
+        assert!(missing.contains("unknown prompt"), "{missing}");
+        assert!(manager.list_resource_templates("absent").is_err());
+        assert!(manager.list_prompts("absent").is_err());
         manager.stop_all();
     }
 

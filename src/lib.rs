@@ -1541,6 +1541,46 @@ impl Agent {
                 Err(err) => ToolOutcome::err(err),
             };
         }
+        if call.name == "lsp_document_symbols" {
+            let Some(path) = args["path"].as_str() else {
+                return ToolOutcome::err("missing `path` argument");
+            };
+            return match tools::resolve(&self.root, path)
+                .and_then(|full| self.lsp.document_symbols(&self.root, &full))
+            {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
+        if call.name == "lsp_rename" {
+            let Some(path) = args["path"].as_str() else {
+                return ToolOutcome::err("missing `path` argument");
+            };
+            let Some(line) = args["line"].as_u64() else {
+                return ToolOutcome::err("missing `line` argument");
+            };
+            let Some(character) = args["character"].as_u64() else {
+                return ToolOutcome::err("missing `character` argument");
+            };
+            let Some(new_name) = args["new_name"].as_str() else {
+                return ToolOutcome::err("missing `new_name` argument");
+            };
+            let (line, character) = match lsp::lsp_position(line, character) {
+                Ok(position) => position,
+                Err(err) => return ToolOutcome::err(err),
+            };
+            let full = match tools::resolve(&self.root, path) {
+                Ok(full) => full,
+                Err(err) => return ToolOutcome::err(err),
+            };
+            return match self
+                .lsp
+                .rename(&self.root, &full, line, character, new_name)
+            {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
         if call.name == "mcp_list_resources" {
             let Some(server) = args["server"].as_str() else {
                 return ToolOutcome::err("missing `server` argument");
@@ -1558,6 +1598,36 @@ impl Agent {
                 return ToolOutcome::err("missing `uri` argument");
             };
             return match self.mcp.read_resource(server, uri) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
+        if call.name == "mcp_list_resource_templates" {
+            let Some(server) = args["server"].as_str() else {
+                return ToolOutcome::err("missing `server` argument");
+            };
+            return match self.mcp.list_resource_templates(server) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
+        if call.name == "mcp_list_prompts" {
+            let Some(server) = args["server"].as_str() else {
+                return ToolOutcome::err("missing `server` argument");
+            };
+            return match self.mcp.list_prompts(server) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(err),
+            };
+        }
+        if call.name == "mcp_get_prompt" {
+            let Some(server) = args["server"].as_str() else {
+                return ToolOutcome::err("missing `server` argument");
+            };
+            let Some(name) = args["name"].as_str() else {
+                return ToolOutcome::err("missing `name` argument");
+            };
+            return match self.mcp.get_prompt(server, name, &args["arguments"]) {
                 Ok(text) => ToolOutcome::ok(text),
                 Err(err) => ToolOutcome::err(err),
             };
@@ -2164,11 +2234,15 @@ pub fn is_read_only(name: &str) -> bool {
             | "lsp_definition"
             | "lsp_references"
             | "lsp_hover"
+            | "lsp_document_symbols"
             | "bash_output"
             | "task_output"
             | "ask_user"
             | "mcp_list_resources"
             | "mcp_read_resource"
+            | "mcp_list_resource_templates"
+            | "mcp_list_prompts"
+            | "mcp_get_prompt"
             | "webfetch"
     )
 }
@@ -3226,9 +3300,66 @@ mod tests {
         assert!(!read.is_error, "{}", read.content);
         assert_eq!(read.content, "hello from fixture");
 
+        let templates = agent.execute_call(
+            &ToolCall {
+                id: "4".to_owned(),
+                name: "mcp_list_resource_templates".to_owned(),
+                arguments: r#"{"server":"fixture"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!templates.is_error, "{}", templates.content);
+        assert!(
+            templates.content.contains("fixture://item/{id}"),
+            "{}",
+            templates.content
+        );
+
+        let prompts = agent.execute_call(
+            &ToolCall {
+                id: "5".to_owned(),
+                name: "mcp_list_prompts".to_owned(),
+                arguments: r#"{"server":"fixture"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!prompts.is_error, "{}", prompts.content);
+        assert!(
+            prompts.content.contains("greet — Greeting prompt"),
+            "{}",
+            prompts.content
+        );
+
+        let prompt = agent.execute_call(
+            &ToolCall {
+                id: "6".to_owned(),
+                name: "mcp_get_prompt".to_owned(),
+                arguments: r#"{"server":"fixture","name":"greet","arguments":{"who":"tking"}}"#
+                    .to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!prompt.is_error, "{}", prompt.content);
+        assert_eq!(prompt.content, "user: Hello, tking!");
+
+        let missing_name = agent.execute_call(
+            &ToolCall {
+                id: "7".to_owned(),
+                name: "mcp_get_prompt".to_owned(),
+                arguments: r#"{"server":"fixture"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(missing_name.is_error);
+        assert!(
+            missing_name.content.contains("missing `name` argument"),
+            "{}",
+            missing_name.content
+        );
+
         let missing = agent.execute_call(
             &ToolCall {
-                id: "3".to_owned(),
+                id: "8".to_owned(),
                 name: "mcp_read_resource".to_owned(),
                 arguments: r#"{"server":"fixture"}"#.to_owned(),
             },
@@ -3318,6 +3449,55 @@ mod tests {
         );
         assert!(zero.is_error);
         assert!(zero.content.contains("1-based"), "{}", zero.content);
+
+        let symbols = agent.execute_call(
+            &ToolCall {
+                id: "6".to_owned(),
+                name: "lsp_document_symbols".to_owned(),
+                arguments: r#"{"path":"main.rs"}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!symbols.is_error, "{}", symbols.content);
+        assert!(
+            symbols.content.contains("main.rs:1:4: function main"),
+            "{}",
+            symbols.content
+        );
+
+        let renamed = agent.execute_call(
+            &ToolCall {
+                id: "7".to_owned(),
+                name: "lsp_rename".to_owned(),
+                arguments: r#"{"path":"main.rs","line":1,"character":4,"new_name":"run"}"#
+                    .to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(!renamed.is_error, "{}", renamed.content);
+        assert_eq!(
+            renamed.content,
+            "renamed to `run`: 2 edits in 1 file(s)\nmain.rs: 2 edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.rs")).unwrap(),
+            "fn run() {}\nfn run() {}\n"
+        );
+
+        let missing_name = agent.execute_call(
+            &ToolCall {
+                id: "8".to_owned(),
+                name: "lsp_rename".to_owned(),
+                arguments: r#"{"path":"main.rs","line":1,"character":4}"#.to_owned(),
+            },
+            &mut tui,
+        );
+        assert!(missing_name.is_error);
+        assert!(
+            missing_name.content.contains("missing `new_name` argument"),
+            "{}",
+            missing_name.content
+        );
 
         agent.lsp.stop_all();
         let _ = std::fs::remove_dir_all(&root);
@@ -3584,8 +3764,13 @@ mod tests {
         assert!(is_read_only("lsp_definition"));
         assert!(is_read_only("lsp_references"));
         assert!(is_read_only("lsp_hover"));
+        assert!(is_read_only("lsp_document_symbols"));
+        assert!(is_read_only("mcp_list_resource_templates"));
+        assert!(is_read_only("mcp_list_prompts"));
+        assert!(is_read_only("mcp_get_prompt"));
         assert!(!is_read_only("write"));
         assert!(!is_read_only("shell"));
+        assert!(!is_read_only("lsp_rename"));
         assert!(!is_read_only("mcp__x__y"));
     }
 

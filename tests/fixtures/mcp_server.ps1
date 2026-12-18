@@ -57,6 +57,33 @@ while ($true) {
                 $errorObj = @{ code = -32002; message = "resource not found: $uri" }
             }
         }
+        'resources/templates/list' {
+            $result = @{ resourceTemplates = @(
+                @{ uriTemplate = 'fixture://item/{id}'; name = 'Fixture item'; description = 'An item by id'; mimeType = 'text/plain' }
+            ) }
+        }
+        'prompts/list' {
+            if ($msg.params.cursor -eq 'page2') {
+                $result = @{ prompts = @(
+                    @{ name = 'plain'; description = 'No arguments' }
+                ) }
+            } else {
+                $result = @{ prompts = @(
+                    @{ name = 'greet'; description = 'Greeting prompt'; arguments = @(@{ name = 'who'; description = 'Who to greet'; required = $true }, @{ name = 'tone'; description = 'Optional tone' }) }
+                ); nextCursor = 'page2' }
+            }
+        }
+        'prompts/get' {
+            $name = $msg.params.name
+            if ($name -eq 'greet') {
+                $who = $msg.params.arguments.who
+                $result = @{ description = 'Greeting prompt'; messages = @(@{ role = 'user'; content = @{ type = 'text'; text = "Hello, ${who}!" } }) }
+            } elseif ($name -eq 'plain') {
+                $result = @{ messages = @(@{ role = 'user'; content = @{ type = 'text'; text = 'plain prompt' } }) }
+            } else {
+                $errorObj = @{ code = -32602; message = "unknown prompt: $name" }
+            }
+        }
         default { $result = @{} }
     }
     if ($null -ne $errorObj) {
