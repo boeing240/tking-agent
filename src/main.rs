@@ -289,10 +289,12 @@ fn run() -> Result<(), String> {
                 agent.update_status(&mut tui);
                 tui.draw_live();
             }
+            Event::Resize(_, _) => {
+                tui.resize();
+            }
             _ => {}
         }
         if let Some(text) = submit {
-            tui.clear_live();
             if text.trim_start().starts_with('/') {
                 if !agent.handle_slash(&text, &mut tui) {
                     tui.print_line(&slash::help());

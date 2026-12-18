@@ -1,6 +1,6 @@
 # tking-agent
 
-AI agent extension for the [tking](https://github.com/boeing240/tking) terminal. One `agent.exe`, inline TUI, bridge tools and permissions.
+AI agent extension for the [tking](https://github.com/boeing240/tking) terminal. One `agent.exe`, a pinned-panel TUI, bridge tools and permissions.
 
 ## Install
 
@@ -98,8 +98,9 @@ Permission policies: `allow`, `ask` (default for mutating tools: an inline choos
 
 ## UI
 
+- Pinned bottom panel: the input stays at the bottom of the window with the model/status row right under it, even when the transcript is short; output scrolls in the region above them and never moves the panel. Typing repaints only the changed panel rows in one synchronized frame, so nothing flickers. A pane resize recomputes the region, clears and repaints the visible transcript from the stored lines, and redraws the panel; the completion list and choosers expand the bottom block, scrolling the transcript up to make room, and shrink it back on close; the pager runs on the alternate screen and restores the panel on exit.
 - Status line: left `agent <version> · provider/model · PLAN|exec`, right `tokens in/out · $cost · pane · cwd · todo done/total: phase · current · bg N · agents N`; the right side shrinks on narrow terminals. `$cost` is priced per model from the `cost` table and updates during the turn: while a step streams, the status adds a live estimate (prompt tokens plus streamed text and tool-call arguments) at the current model's rate; when the step ends it is replaced by the provider-reported usage (or the same estimate if the provider reports none), and an error or cancel drops it.
-- During a turn the footer shows a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…`.
+- During a turn the input row is replaced by a spinner with the current phase and elapsed time: `thinking…`, `streaming…`, `running shell…`, `waiting for approval…`, `compacting…` (`Esc to cancel`); the model row stays below it.
 - `/usage` prints total tokens and cost plus a per-model breakdown (`model: in/out tokens, $cost`); each step's usage is charged to the model that produced it, so switching models does not reprice earlier turns, and a config reload reprices from the updated table.
 - `/compact` summarizes everything before the last user turn on demand, even when `compact_at` was not reached; the last turn stays intact when it fits the keep budget, otherwise only the last user prompt is kept (the same fallback as context-overflow recovery). Esc cancels, and `[nothing to compact]` is printed when there is no older history.
 - Tool calls and results are human readable (`● edit · src/lib.rs`, `✓ +3 -1 · 0.1s`, `✗ error · ...`); streamed markdown supports headings, bold, inline code, code fences and bullet lists. Fenced code with a language tag (`rust`, `js`/`ts`, `python`, `sh`/`bash`, `c`/`cpp`/`java`/`go` and friends) is syntax-highlighted with the theme colors (keywords, strings, comments, numbers); untagged or unknown fences stay dim. `edit` and `write` results show a diff block after the `+N -M` header: removed lines in red (`- `) and added lines in green (`+ `), up to 6 lines. Long tool output previews collapse to 6 lines and end with `… N more lines (see tool output)`; the full output stays in the tool result sent to the model.

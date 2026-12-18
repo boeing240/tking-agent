@@ -1077,21 +1077,27 @@ impl Agent {
         let mut cancelled = false;
         loop {
             tui.tick();
+            if cancel::take_resized() {
+                tui.resize();
+            }
             self.drain_background_events(tui)?;
-            if event::poll(Duration::from_millis(20)).unwrap_or(false)
-                && let Ok(Event::Key(key)) = event::read()
-                && key.kind != KeyEventKind::Release
-            {
-                if key.code == KeyCode::Esc {
-                    cancel_flag.store(true, Ordering::SeqCst);
-                    cancelled = true;
-                    break;
-                }
-                if ctrl_letter(&key) == Some('c') {
-                    cancel_flag.store(true, Ordering::SeqCst);
-                    cancelled = true;
-                    self.quit_requested = true;
-                    break;
+            if event::poll(Duration::from_millis(20)).unwrap_or(false) {
+                match event::read() {
+                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                        if key.code == KeyCode::Esc {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            cancelled = true;
+                            break;
+                        }
+                        if ctrl_letter(&key) == Some('c') {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            cancelled = true;
+                            self.quit_requested = true;
+                            break;
+                        }
+                    }
+                    Ok(Event::Resize(_, _)) => tui.resize(),
+                    _ => {}
                 }
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -1323,6 +1329,9 @@ impl Agent {
             }
             let mut received = 0;
             while received < total {
+                if cancel::take_resized() {
+                    tui.resize();
+                }
                 tui.tick();
                 let _ = self.drain_background_events(tui);
                 if cancel::poll() {
@@ -1929,14 +1938,21 @@ impl Agent {
         let mut failed = false;
         loop {
             tui.tick();
-            if event::poll(Duration::from_millis(20)).unwrap_or(false)
-                && let Ok(Event::Key(key)) = event::read()
-                && key.kind != KeyEventKind::Release
-                && key.code == KeyCode::Esc
-            {
-                cancel_flag.store(true, Ordering::SeqCst);
-                cancelled = true;
-                break;
+            if cancel::take_resized() {
+                tui.resize();
+            }
+            if event::poll(Duration::from_millis(20)).unwrap_or(false) {
+                match event::read() {
+                    Ok(Event::Key(key))
+                        if key.kind != KeyEventKind::Release && key.code == KeyCode::Esc =>
+                    {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        cancelled = true;
+                        break;
+                    }
+                    Ok(Event::Resize(_, _)) => tui.resize(),
+                    _ => {}
+                }
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => text.push_str(&chunk),

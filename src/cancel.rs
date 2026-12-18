@@ -7,6 +7,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use crate::input::ctrl_letter;
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static RESIZED: AtomicBool = AtomicBool::new(false);
 
 /// A per-request cancellation token. Unlike the global [`requested`] flag it
 /// can be handed to a provider stream or a background subagent without one
@@ -40,6 +41,16 @@ pub fn requested() -> bool {
     CANCELLED.load(Ordering::SeqCst)
 }
 
+/// True once after a terminal resize was seen by [`poll`], so the turn loop
+/// can repaint the panel even when a blocking tool consumed the event.
+pub fn take_resized() -> bool {
+    RESIZED.swap(false, Ordering::SeqCst)
+}
+
+fn note_resized() {
+    RESIZED.store(true, Ordering::SeqCst);
+}
+
 pub fn set() {
     CANCELLED.store(true, Ordering::SeqCst);
 }
@@ -57,6 +68,9 @@ pub fn poll() -> bool {
                     set();
                     return true;
                 }
+            }
+            Ok(Event::Resize(_, _)) => {
+                note_resized();
             }
             Ok(_) => {}
             Err(_) => break,
@@ -94,5 +108,13 @@ mod tests {
             KeyModifiers::CONTROL
         )));
         assert!(!is_cancel_key(&key(KeyCode::Char('c'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn a_seen_resize_is_taken_once() {
+        let _ = take_resized();
+        note_resized();
+        assert!(take_resized());
+        assert!(!take_resized(), "the flag clears after one repaint");
     }
 }

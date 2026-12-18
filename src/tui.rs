@@ -3,19 +3,19 @@ use std::io::{Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::{Hide, MoveRight, MoveTo, MoveToColumn, MoveUp, Show};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
 use crate::config;
 use crate::input::ctrl_letter;
-use crate::render::{MarkdownLite, format_elapsed, spinner_frame, strip_ansi};
+use crate::render::{MarkdownLite, spinner_frame, strip_ansi};
 use crate::slash;
 
 type Rgb = (u8, u8, u8);
@@ -474,20 +474,115 @@ pub fn choose_action(code: KeyCode, _selected: usize, count: usize) -> ChooseAct
     }
 }
 
-/// Where the cursor sits inside the live region and how tall the input area
-/// is, for a terminal `width` cells wide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LiveLayout {
-    /// Rows between the status row and the cursor's row.
-    cursor_row: usize,
-    /// Column of the cursor inside its row.
-    cursor_column: usize,
-    /// Rows the input area (prompt and input) spans.
-    rows: usize,
-    /// Column where the input ends; `width` means the last row is full.
-    end_column: usize,
-    /// Rows the completion list takes above the status row.
-    overlay_rows: usize,
+/// The bottom block of one frame: rows top to bottom, where the cursor sits
+/// inside it, and the last row of the transcript scroll region above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameLayout {
+    /// Last row of the transcript scroll region (0 means no region).
+    top: usize,
+    /// Bottom block rows, top to bottom.
+    rows: Vec<String>,
+    /// Hardware cursor as (row index inside the block, 0-based column).
+    cursor: Option<(usize, usize)>,
+    /// True when the cursor is hidden (a turn or a modal without text input).
+    hidden: bool,
+}
+
+/// The bottom block that is currently on screen, for row-level diffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrawnPanel {
+    width: usize,
+    height: usize,
+    top: usize,
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
+    hidden: bool,
+}
+
+fn format_clock(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Splits styled text (ANSI SGR sequences allowed) into rows of `width` cells.
+/// Escape sequences pass through without taking cells.
+fn wrap_styled(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            row.push(ch);
+            match chars.peek().copied() {
+                Some('[') => {
+                    row.push(chars.next().unwrap());
+                    for next in chars.by_ref() {
+                        row.push(next);
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    row.push(chars.next().unwrap());
+                    let mut escaped = false;
+                    for next in chars.by_ref() {
+                        row.push(next);
+                        if next == '\x07' || (escaped && next == '\\') {
+                            break;
+                        }
+                        escaped = next == '\x1b';
+                    }
+                }
+                Some(other) => {
+                    row.push(other);
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\t' {
+            let spaces = 8 - (used % 8);
+            for _ in 0..spaces {
+                if used + 1 > width {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                row.push(' ');
+                used += 1;
+            }
+            continue;
+        }
+        let cell = char_width(ch);
+        if cell == 0 {
+            row.push(ch);
+            continue;
+        }
+        if used + cell > width && used > 0 {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        if cell > width {
+            row.push(' ');
+            used = width;
+            continue;
+        }
+        row.push(ch);
+        used += cell;
+    }
+    rows.push(row);
+    rows
 }
 
 /// Cells a character takes in the terminal: control characters take none and
@@ -585,6 +680,69 @@ fn sanitize_line(text: &str) -> String {
     clean_line(&strip_ansi(text))
 }
 
+/// Keeps ANSI SGR colour sequences but drops every other escape sequence,
+/// expands tabs to 8-column stops and drops CR and control characters. The
+/// result can be replayed by `wrap_styled` to repaint a transcript line.
+fn sanitize_styled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut seq = String::from("\x1b[");
+                    let mut sgr = true;
+                    for next in chars.by_ref() {
+                        seq.push(next);
+                        if ('\x40'..='\x7e').contains(&next) {
+                            if next != 'm' {
+                                sgr = false;
+                            }
+                            break;
+                        }
+                    }
+                    if sgr {
+                        out.push_str(&seq);
+                    }
+                }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    let mut escaped = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (escaped && next == '\\') {
+                            break;
+                        }
+                        escaped = next == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        match ch {
+            '\t' => {
+                let spaces = 8 - (col % 8);
+                for _ in 0..spaces {
+                    out.push(' ');
+                }
+                col += spaces;
+            }
+            '\r' => {}
+            ch if ch.is_control() => {}
+            ch => {
+                out.push(ch);
+                col += char_width(ch);
+            }
+        }
+    }
+    out
+}
+
 fn line_label(lines: usize) -> String {
     if lines == 1 {
         "1 line".to_owned()
@@ -608,13 +766,6 @@ fn sanitize_paste(text: &str) -> String {
         .map(clean_line)
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn is_bg_badge(part: &str) -> bool {
-    let count = part
-        .strip_prefix("bg ")
-        .or_else(|| part.strip_prefix("agents "));
-    count.is_some_and(|count| !count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 fn load_history(path: &Path) -> Vec<String> {
@@ -827,6 +978,10 @@ struct PasteBlock {
 /// longer or multiline becomes a paste block.
 const PASTE_INLINE_MAX_CHARS: usize = 500;
 
+/// The input grows with wrapped text up to this many rows (or half the
+/// terminal height, whichever is smaller).
+const PANEL_MAX_INPUT_ROWS: usize = 8;
+
 pub struct Tui {
     pub theme: Theme,
     pub prompt: String,
@@ -845,17 +1000,23 @@ pub struct Tui {
     history_path: PathBuf,
     history_index: Option<usize>,
     stashed: String,
-    drawn_layout: Option<LiveLayout>,
+    drawn: Option<DrawnPanel>,
+    region_top: usize,
+    transcript_pos: (usize, usize),
+    transcript_rows: usize,
+    pending_wrap: bool,
+    modal_lines: Option<Vec<String>>,
+    modal_cursor: Option<usize>,
+    #[cfg(test)]
+    size: Option<(usize, usize)>,
     raw: bool,
     turn_active: bool,
-    footer_drawn: bool,
-    footer_below: bool,
-    stream_col: usize,
     tick_count: usize,
     markdown: MarkdownLite,
     completion: Option<CompletionState>,
     completion_dismissed: Option<String>,
     transcript: Vec<String>,
+    transcript_styled: Vec<String>,
     paste_blocks: Vec<PasteBlock>,
     next_paste_id: usize,
 }
@@ -886,17 +1047,23 @@ impl Tui {
             history_path: config::home().join("history"),
             history_index: None,
             stashed: String::new(),
-            drawn_layout: None,
+            drawn: None,
+            region_top: 0,
+            transcript_pos: (0, 0),
+            transcript_rows: 0,
+            pending_wrap: false,
+            modal_lines: None,
+            modal_cursor: None,
+            #[cfg(test)]
+            size: None,
             raw: false,
             turn_active: false,
-            footer_drawn: false,
-            footer_below: false,
-            stream_col: 0,
             tick_count: 0,
             markdown: MarkdownLite::new(),
             completion: None,
             completion_dismissed: None,
             transcript: Vec::new(),
+            transcript_styled: Vec::new(),
             paste_blocks: Vec::new(),
             next_paste_id: 1,
         }
@@ -905,9 +1072,19 @@ impl Tui {
     pub fn enter(&mut self) -> Result<(), String> {
         enable_raw_mode().map_err(|err| err.to_string())?;
         let mut out = stdout();
-        let _ = execute!(out, EnableBracketedPaste);
+        let _ = execute!(out, EnableBracketedPaste, Hide);
         self.raw = true;
         self.history = load_history(&self.history_path);
+        let (width, height) = self.terminal_size();
+        self.transcript_pos = (0, 0);
+        self.transcript_rows = 0;
+        self.pending_wrap = false;
+        let sequence = self.install_region(width, height);
+        let _ = out.write_all(b"\x1b[2J\x1b[H");
+        if !sequence.is_empty() {
+            let _ = out.write_all(sequence.as_bytes());
+        }
+        let _ = out.flush();
         Ok(())
     }
 
@@ -916,12 +1093,23 @@ impl Tui {
     }
 
     pub fn leave(&mut self) {
-        self.clear_live();
+        let sequence = self.leave_sequence();
         let mut out = stdout();
+        let _ = out.write_all(sequence.as_bytes());
         let _ = execute!(out, DisableBracketedPaste);
-        let _ = writeln!(out);
         let _ = disable_raw_mode();
         self.raw = false;
+        self.region_top = 0;
+    }
+
+    /// Erases the panel, drops the scroll region and puts the cursor back
+    /// where the transcript continues so the shell prompt prints below it.
+    fn leave_sequence(&mut self) -> String {
+        let clear = self.clear_frame().unwrap_or_default();
+        let (_, height) = self.terminal_size();
+        let row = self.transcript_pos.0.min(height.saturating_sub(1)) + 1;
+        let column = self.transcript_pos.1 + 1;
+        format!("{clear}\x1b[r\x1b[{row};{column}H\x1b[?25h\r\n")
     }
 
     fn write_out(&self, text: &str) {
@@ -936,12 +1124,12 @@ impl Tui {
         }
     }
 
-    /// Erases the frame that was actually drawn last, not one recomputed from
+    /// Erases the panel that was actually drawn last, not one recomputed from
     /// the current state: the completion list may have shrunk or closed since.
     fn clear_frame(&mut self) -> Option<String> {
-        self.clear_footer();
-        let layout = self.drawn_layout.take()?;
-        Some(self.live_clear_sequence(&layout))
+        let panel = self.drawn.take()?;
+        let block_top = panel.height.saturating_sub(panel.rows.len()) + 1;
+        Some(format!("\x1b[{block_top};1H\x1b[J\x1b[?25l"))
     }
 
     pub fn set_phase(&mut self, label: &str) {
@@ -955,309 +1143,654 @@ impl Tui {
                 label: label.to_owned(),
                 started: Instant::now(),
             });
-            if self.footer_drawn {
-                self.refresh_footer();
-            }
+            self.refresh_footer();
         }
     }
 
     pub fn clear_phase(&mut self) {
-        if self.phase.take().is_some() && self.footer_drawn {
+        if self.phase.take().is_some() {
             self.refresh_footer();
         }
     }
 
     pub fn tick(&mut self) {
         self.tick_count += 1;
-        if self.footer_drawn && self.tick_count.is_multiple_of(5) {
+        if self.drawn.is_some() && self.tick_count.is_multiple_of(5) {
             self.refresh_footer();
         }
     }
 
-    /// Starts a turn: the status row stays on screen as a footer below the
-    /// streamed answer until the turn ends.
+    /// Starts a turn: the input row is replaced by the phase row until the
+    /// turn ends and streamed output goes into the transcript region above
+    /// the pinned panel.
     pub fn begin_turn(&mut self) {
         self.turn_active = true;
-        self.stream_col = 0;
         self.markdown = MarkdownLite::new();
-        self.draw_footer();
+        self.draw_live();
     }
 
-    /// Ends a turn and removes the footer, leaving the cursor where the next
-    /// live region should be drawn.
+    /// Ends a turn, finishes a dangling streamed line and puts the input row
+    /// back into the panel.
     pub fn end_turn(&mut self) {
         self.turn_active = false;
-        self.clear_footer();
-        if self.stream_col > 0 {
-            self.write_out("\r\n");
-            self.stream_col = 0;
+        if self.transcript_pos.1 != 0 || self.pending_wrap {
+            self.write_transcript("\n");
         }
+        self.draw_live();
     }
 
-    /// Repaints the footer in place, e.g. after the status text changed.
+    /// Repaints the panel in place, e.g. after the status text changed. The
+    /// row diff skips every unchanged row, so nothing flickers.
     pub fn refresh_footer(&mut self) {
-        if !self.footer_drawn {
-            return;
+        if self.drawn.is_some() {
+            self.draw_live();
         }
-        let width = self.terminal_width().max(1);
-        let line = self.footer_line(width);
-        self.write_out(&format!("\r{line}"));
     }
 
-    fn footer_line(&self, width: usize) -> String {
-        let mut text = String::from("\r");
-        let mut used = 0usize;
-        if let Some(phase) = &self.phase {
-            let plain = format!(
-                "{} {}… {}",
-                spinner_frame(self.tick_count),
-                phase.label,
-                format_elapsed(phase.started.elapsed())
-            );
-            let phase_width: usize = plain.chars().map(char_width).sum();
-            if phase_width + 3 < width {
-                text.push_str(&paint(&plain, self.theme.accent));
-                text.push_str(&paint(" · ", self.theme.dim));
-                used += phase_width + 3;
-                // Keep the `bg N` and `agents N` badges before the long
-                // status so the phase line does not push them off a narrow
-                // footer.
-                let mut right_parts = self.status_right.clone();
-                let mut badges: Vec<String> = Vec::new();
-                let mut index = right_parts.len();
-                while index > 0 {
-                    index -= 1;
-                    if !is_bg_badge(&right_parts[index]) {
-                        continue;
-                    }
-                    let badge_width: usize = right_parts[index].chars().map(char_width).sum();
-                    if used + badge_width + 3 > width {
-                        break;
-                    }
-                    let badge = right_parts.remove(index);
-                    used += badge_width + 3;
-                    badges.insert(0, badge);
-                }
-                for badge in &badges {
-                    text.push_str(&paint(badge, self.theme.dim));
-                    text.push_str(&paint(" · ", self.theme.dim));
-                }
-                let remaining = width - used;
-                let (status_line, status_width) =
-                    self.status_line_with_right(remaining, &right_parts);
-                text.push_str(&status_line);
-                used += status_width;
-            } else {
-                let (mut clipped, mut clipped_width) = truncate_cells(&plain, width);
-                let plain_width: usize = plain.chars().map(char_width).sum();
-                if clipped_width < plain_width && width > 0 {
-                    let (mut head, head_width) = truncate_cells(&plain, width - 1);
-                    head.push('…');
-                    clipped = head;
-                    clipped_width = head_width + 1;
-                }
-                text.push_str(&paint(&clipped, self.theme.accent));
-                used += clipped_width;
+    /// The terminal width and height in cells.
+    fn terminal_size(&self) -> (usize, usize) {
+        #[cfg(test)]
+        if let Some(size) = self.size {
+            return (size.0.max(1), size.1.max(1));
+        }
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        ((cols as usize).max(1), (rows as usize).max(1))
+    }
+
+    /// Installs the transcript scroll region for `width` x `height` and
+    /// clears the rows the panel no longer covers. The transcript cursor is
+    /// left alone; callers adjust it for the new region.
+    fn install_region(&mut self, width: usize, height: usize) -> String {
+        let layout = self.frame_layout(width, height);
+        let mut out = String::new();
+        if self.region_top == layout.top {
+            return out;
+        }
+        if layout.top == 0 {
+            out.push_str("\x1b[r");
+        } else {
+            out.push_str(&format!("\x1b[1;{}r", layout.top));
+        }
+        if self.region_top > 0 && layout.top > self.region_top {
+            for row in (self.region_top + 1)..=layout.top {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            }
+        }
+        self.region_top = layout.top;
+        self.transcript_rows = self.transcript_rows.min(layout.top);
+        out
+    }
+
+    /// The model/status row: left `agent <version> · <provider>/<model> ·
+    /// exec|PLAN`, right `tokens · $ · pane · cwd · todo · bg/agents`.
+    fn model_row(&self, width: usize) -> String {
+        self.status_line_with_width(width).0
+    }
+
+    /// The row that replaces the input while a turn or a phase is active.
+    fn phase_row(&self, width: usize) -> String {
+        let width = width.max(1);
+        let (label, elapsed) = match &self.phase {
+            Some(phase) => (phase.label.as_str(), format_clock(phase.started.elapsed())),
+            None => ("thinking", "0:00".to_owned()),
+        };
+        let head = format!("{} {}… {elapsed}", spinner_frame(self.tick_count), label);
+        let tail = " · Esc to cancel";
+        let head_width: usize = head.chars().map(char_width).sum();
+        let tail_width: usize = tail.chars().map(char_width).sum();
+        if head_width + tail_width <= width {
+            format!(
+                "{}{}",
+                paint(&head, self.theme.accent),
+                paint(tail, self.theme.dim)
+            )
+        } else {
+            let (clipped, _) = truncate_cells(&format!("{head}{tail}"), width);
+            paint(&clipped, self.theme.accent)
+        }
+    }
+
+    /// Wraps the prompt and the input into at most `cap` rows, keeping the
+    /// cursor row visible, and returns the rows plus the cursor inside them.
+    fn input_rows(&self, width: usize, cap: usize) -> (Vec<String>, Option<(usize, usize)>) {
+        let width = width.max(1);
+        let cap = cap.max(1);
+        let prompt_chars = self.prompt.chars().count();
+        let target = prompt_chars + self.display_cursor();
+        let mut rows: Vec<String> = vec![String::new()];
+        let mut row = 0usize;
+        let mut column = 0usize;
+        for ch in self.prompt.chars() {
+            let cell = char_width(ch);
+            if cell > 0 && column + cell > width && column > 0 {
+                rows.push(String::new());
+                row += 1;
+                column = 0;
+            }
+            if cell > width {
+                rows[row].push(' ');
+                column = width;
+                continue;
+            }
+            rows[row].push(ch);
+            column += cell;
+        }
+        for line in rows.iter_mut() {
+            *line = paint(line, self.theme.accent);
+        }
+        let mut cursor: Option<(usize, usize)> = None;
+        let mut consumed = prompt_chars;
+        if consumed == target {
+            cursor = Some((row, column.min(width - 1)));
+        }
+        if self.input.is_empty() {
+            let hint = self.input_hint.as_deref().unwrap_or(PLACEHOLDER);
+            let (placeholder, placeholder_width) =
+                truncate_cells(hint, width.saturating_sub(column));
+            if placeholder_width > 0 {
+                rows[row].push_str(&paint(&placeholder, self.theme.dim));
             }
         } else {
-            let (status_line, status_width) = self.status_line_with_width(width);
-            text.push_str(&status_line);
-            used = status_width;
+            let display = self.display_input();
+            for ch in display.chars() {
+                if consumed == target {
+                    cursor = Some((row, column.min(width - 1)));
+                }
+                consumed += 1;
+                if ch == '\n' {
+                    rows.push(String::new());
+                    row += 1;
+                    column = 0;
+                    continue;
+                }
+                let cell = char_width(ch);
+                if cell > 0 && column + cell > width && column > 0 {
+                    rows.push(String::new());
+                    row += 1;
+                    column = 0;
+                }
+                if cell > width {
+                    rows[row].push(' ');
+                    column = width;
+                    continue;
+                }
+                rows[row].push(ch);
+                column += cell;
+            }
         }
-        if used < width {
-            text.push_str("\x1b[K");
-        }
-        text
+        let cursor = cursor.unwrap_or((row, column.min(width - 1)));
+        let total = rows.len();
+        let start = if total > cap {
+            let preferred = cursor.0.saturating_sub(cap - 1);
+            preferred.min(total - cap)
+        } else {
+            0
+        };
+        let end = (start + cap).min(total);
+        let window = rows[start..end].to_vec();
+        (window, Some((cursor.0 - start, cursor.1)))
     }
 
-    fn draw_footer(&mut self) {
-        if self.footer_drawn {
-            return;
-        }
-        let width = self.terminal_width().max(1);
-        self.footer_below = self.stream_col > 0;
-        if self.footer_below {
-            self.write_out("\r\n");
-        }
-        let line = self.footer_line(width);
-        self.write_out(&line);
-        self.footer_drawn = true;
-    }
-
-    fn clear_footer(&mut self) {
-        if !self.footer_drawn {
-            return;
-        }
-        let mut out = Vec::new();
-        let _ = execute!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown));
-        if self.footer_below {
-            let _ = execute!(out, MoveUp(1));
-        }
-        if self.stream_col > 0 {
-            let _ = execute!(
-                out,
-                MoveRight(self.stream_col.min(u16::MAX as usize) as u16)
-            );
-        }
-        self.write_out(&String::from_utf8_lossy(&out));
-        self.footer_drawn = false;
-    }
-
-    /// Converts streamed text to terminal output and advances `stream_col`,
-    /// including wrapping and the pending-wrap state of a full row.
-    fn advance_stream(&mut self, text: &str, width: usize) -> String {
+    /// Lays out the bottom block for `width` x `height`: the modal rows or
+    /// the completion overlay, then the input (or the phase row), then the
+    /// model row; the transcript region ends right above it.
+    fn frame_layout(&self, width: usize, height: usize) -> FrameLayout {
         let width = width.max(1);
-        let mut col = self.stream_col;
+        let height = height.max(1);
+        let max_block = if height > 2 { height - 1 } else { height };
+        if let Some(lines) = &self.modal_lines {
+            let mut rows: Vec<String> = Vec::new();
+            for line in lines {
+                rows.extend(wrap_styled(line, width));
+            }
+            let keep = max_block.saturating_sub(1).max(1);
+            if rows.len() > keep {
+                rows.drain(..rows.len() - keep);
+            }
+            rows.push(self.model_row(width));
+            let mut cursor = match (self.modal_cursor, rows.len().checked_sub(2)) {
+                (Some(column), Some(row)) => Some((row, column.min(width - 1))),
+                _ => None,
+            };
+            if rows.len() > max_block {
+                let drop = rows.len() - max_block;
+                rows.drain(..drop);
+                cursor = cursor.and_then(|(row, column)| {
+                    if row >= drop {
+                        Some((row - drop, column))
+                    } else {
+                        None
+                    }
+                });
+            }
+            let top = if rows.len() < height {
+                height - rows.len()
+            } else {
+                0
+            };
+            return FrameLayout {
+                top,
+                rows,
+                cursor,
+                hidden: cursor.is_none(),
+            };
+        }
+        let overlay_all = self.overlay_lines(width);
+        let (input_rows, cursor) = if self.turn_active || self.phase.is_some() {
+            (vec![self.phase_row(width)], None)
+        } else {
+            let cap = PANEL_MAX_INPUT_ROWS
+                .min((height / 2).max(1))
+                .min(max_block.saturating_sub(1).max(1));
+            self.input_rows(width, cap)
+        };
+        let model = self.model_row(width);
+        let keep_overlay = overlay_all
+            .len()
+            .min(max_block.saturating_sub(input_rows.len() + 1));
+        let overlay_start = overlay_all.len() - keep_overlay;
+        let mut rows: Vec<String> = Vec::with_capacity(keep_overlay + input_rows.len() + 1);
+        rows.extend(overlay_all[overlay_start..].iter().cloned());
+        let offset = rows.len();
+        rows.extend(input_rows);
+        rows.push(model);
+        let mut cursor = cursor.map(|(r, c)| (offset + r, c));
+        if rows.len() > max_block {
+            let drop = rows.len() - max_block;
+            rows.drain(..drop);
+            cursor = cursor.and_then(|(row, column)| {
+                if row >= drop {
+                    Some((row - drop, column))
+                } else {
+                    None
+                }
+            });
+        }
+        let top = if rows.len() < height {
+            height - rows.len()
+        } else {
+            0
+        };
+        FrameLayout {
+            top,
+            rows,
+            cursor,
+            hidden: cursor.is_none(),
+        }
+    }
+
+    /// Writes transcript text inside the scroll region, wrapping at `width`
+    /// and scrolling the region at its bottom row. Styles pass through.
+    fn emit_transcript(&mut self, text: &str, width: usize, top: usize) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let width = width.max(1);
+        let top = top.max(1);
+        let (mut row, mut col) = self.transcript_pos;
+        if row >= top {
+            row = top - 1;
+            col = 0;
+            self.pending_wrap = false;
+            self.transcript_rows = row;
+        }
         let mut out = String::new();
-        for ch in text.chars() {
-            if ch == '\n' {
-                out.push_str("\r\n");
-                col = 0;
+        let mut placed = false;
+        let mut pending = self.pending_wrap;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if !placed {
+                    out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                    placed = true;
+                }
+                out.push(ch);
+                match chars.peek().copied() {
+                    Some('[') => {
+                        out.push(chars.next().unwrap());
+                        for next in chars.by_ref() {
+                            out.push(next);
+                            if ('\x40'..='\x7e').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']' | 'P' | '_' | '^' | 'X') => {
+                        out.push(chars.next().unwrap());
+                        let mut escaped = false;
+                        for next in chars.by_ref() {
+                            out.push(next);
+                            if next == '\x07' || (escaped && next == '\\') {
+                                break;
+                            }
+                            escaped = next == '\x1b';
+                        }
+                    }
+                    Some(other) => {
+                        out.push(other);
+                        chars.next();
+                    }
+                    None => {}
+                }
                 continue;
             }
             if ch == '\r' {
-                out.push('\r');
+                continue;
+            }
+            if ch == '\n' {
+                if !placed {
+                    out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                    placed = true;
+                }
+                out.push_str("\r\n\x1b[K");
+                pending = false;
+                if row + 1 >= top {
+                    row = top - 1;
+                } else {
+                    row += 1;
+                }
                 col = 0;
+                continue;
+            }
+            if ch == '\t' {
+                let mut target = col + (8 - col % 8);
+                while col < target {
+                    if pending || col + 1 > width {
+                        if !placed {
+                            out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                            placed = true;
+                        }
+                        out.push_str("\r\n\x1b[K");
+                        pending = false;
+                        if row + 1 >= top {
+                            row = top - 1;
+                        } else {
+                            row += 1;
+                        }
+                        col = 0;
+                        target = target.saturating_sub(width);
+                        continue;
+                    }
+                    if !placed {
+                        out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                        placed = true;
+                    }
+                    out.push(' ');
+                    col += 1;
+                    if col >= width {
+                        pending = true;
+                    }
+                }
                 continue;
             }
             let cell = char_width(ch);
             if cell == 0 {
+                if !placed {
+                    out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                    placed = true;
+                }
                 out.push(ch);
                 continue;
             }
-            if col >= width {
+            if pending || (col + cell > width && col > 0) {
+                if !placed {
+                    out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                    placed = true;
+                }
+                out.push_str("\r\n\x1b[K");
+                pending = false;
+                if row + 1 >= top {
+                    row = top - 1;
+                } else {
+                    row += 1;
+                }
                 col = 0;
             }
-            if col + cell > width {
-                col = 0;
+            if !placed {
+                out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+                placed = true;
+            }
+            if cell > width {
+                out.push(' ');
+                col = width;
+                pending = true;
+                continue;
             }
             out.push(ch);
             col += cell;
+            if col >= width {
+                pending = true;
+            }
         }
-        if col >= width {
-            out.push_str("\r\n");
-            col = 0;
-        }
-        self.stream_col = col;
+        self.transcript_pos = (row, col);
+        self.pending_wrap = pending;
+        let used = if pending || col > 0 { row + 1 } else { row };
+        self.transcript_rows = self.transcript_rows.max(used).min(top);
         out
     }
 
-    pub fn draw_live(&mut self) {
-        if self.drawn_layout.is_some() {
-            self.clear_live();
+    fn write_transcript(&mut self, styled: &str) {
+        if !self.raw {
+            self.write_out(&styled.replace('\n', "\r\n"));
+            return;
         }
-        let sequence = self.draw_frame(self.terminal_width());
-        self.write_out(&sequence);
-    }
-
-    fn draw_frame(&mut self, width: usize) -> String {
-        let layout = self.live_layout(width);
-        let sequence = self.live_draw_sequence(width);
-        self.drawn_layout = Some(layout);
-        sequence
-    }
-
-    /// The terminal width in cells.
-    fn terminal_width(&self) -> usize {
-        crossterm::terminal::size()
-            .map(|(cols, _)| cols as usize)
-            .unwrap_or(80)
-            .max(1)
-    }
-
-    fn live_layout(&self, width: usize) -> LiveLayout {
-        let width = width.max(1);
-        let prompt = self.prompt.chars().count();
-        let target = prompt + self.display_cursor();
-        let display = self.display_input();
-        let mut row = 0usize;
-        let mut column = 0usize;
-        let mut cursor = None;
-        for (consumed, ch) in self.prompt.chars().chain(display.chars()).enumerate() {
-            if consumed == target {
-                cursor = Some((row, column.min(width - 1)));
+        let (width, height) = self.terminal_size();
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|panel| panel.width != width || panel.height != height)
+        {
+            // The terminal resized before the resize event was handled: move
+            // the region first so this text lands inside it, and leave the
+            // stale panel geometry so the next draw repaints everything.
+            let layout = self.frame_layout(width, height);
+            let sequence = self.install_region(width, height);
+            if layout.top > 0 {
+                if self.transcript_pos.0 >= layout.top {
+                    self.transcript_pos = (layout.top - 1, 0);
+                    self.pending_wrap = false;
+                    self.transcript_rows = self.transcript_pos.0;
+                }
+                self.transcript_rows = self.transcript_rows.min(layout.top);
+            } else {
+                self.transcript_pos = (0, 0);
+                self.transcript_rows = 0;
+                self.pending_wrap = false;
             }
-            if ch == '\n' {
-                row += 1;
-                column = 0;
-                continue;
+            if !sequence.is_empty() {
+                self.write_out(&sequence);
             }
-            let cell = char_width(ch);
-            if column + cell > width {
-                row += 1;
-                column = 0;
-            }
-            column += cell;
         }
-        let (cursor_row, cursor_column) = cursor.unwrap_or((row, column.min(width - 1)));
-        LiveLayout {
-            cursor_row,
-            cursor_column,
-            rows: row + 1,
-            end_column: column.min(width),
-            overlay_rows: self.overlay_rows(),
-        }
-    }
-
-    /// The escape sequence that erases a drawn live region and leaves the
-    /// cursor on the status row.
-    fn live_clear_sequence(&self, layout: &LiveLayout) -> String {
-        let mut out = Vec::new();
-        let _ = execute!(
-            out,
-            MoveUp((1 + layout.overlay_rows + layout.cursor_row).min(u16::MAX as usize) as u16),
-            MoveToColumn(0),
-            Clear(ClearType::FromCursorDown)
-        );
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    /// The escape sequence that paints the completion overlay, the status row
-    /// and the input area, leaving the cursor at its editing position.
-    fn live_draw_sequence(&self, width: usize) -> String {
-        let layout = self.live_layout(width);
-        let mut text = String::from("\r");
-        for line in self.overlay_lines(width) {
-            text.push_str(&line);
-            text.push_str("\x1b[K\r\n");
-        }
-        let (status_line, status_width) = self.status_line_with_width(width);
-        text.push_str(&status_line);
-        if status_width < width {
-            text.push_str("\x1b[K");
-        }
-        text.push_str("\r\n");
-        text.push_str(&paint(&self.prompt, self.theme.accent));
-        if self.input.is_empty() {
-            let prompt_width: usize = self.prompt.chars().map(char_width).sum();
-            let hint = self.input_hint.as_deref().unwrap_or(PLACEHOLDER);
-            let (placeholder, placeholder_width) =
-                truncate_cells(hint, width.saturating_sub(prompt_width));
-            if placeholder_width > 0 {
-                text.push_str(&paint(&placeholder, self.theme.dim));
-            }
+        let (width, height) = self.terminal_size();
+        let top = if self.region_top > 0 {
+            self.region_top
         } else {
-            text.push_str(&self.display_input().replace('\n', "\r\n"));
+            height
+        };
+        let sequence = self.emit_transcript(styled, width, top);
+        if !sequence.is_empty() {
+            self.write_out(&sequence);
         }
-        if layout.end_column < width {
-            text.push_str("\x1b[K");
+    }
+
+    pub fn draw_live(&mut self) {
+        let (width, height) = self.terminal_size();
+        let sequence = self.render_panel(width, height);
+        if !sequence.is_empty() {
+            self.write_out(&sequence);
         }
-        text.push('\r');
-        let up = layout.rows - 1 - layout.cursor_row;
-        if up > 0 {
-            let mut out = Vec::new();
-            let _ = execute!(out, MoveUp(up.min(u16::MAX as usize) as u16));
-            text.push_str(&String::from_utf8_lossy(&out));
+    }
+
+    /// Recomputes the region for the current terminal size, repaints the
+    /// visible transcript tail from the stored lines and redraws the panel in
+    /// full.
+    pub fn resize(&mut self) {
+        let sequence = self.resize_sequence();
+        if !sequence.is_empty() {
+            self.write_out(&sequence);
         }
-        if layout.cursor_column > 0 {
-            let mut out = Vec::new();
-            let _ = execute!(
-                out,
-                MoveRight(layout.cursor_column.min(u16::MAX as usize) as u16)
-            );
-            text.push_str(&String::from_utf8_lossy(&out));
+    }
+
+    /// The last `max_rows` wrapped rows of the stored transcript, oldest
+    /// first, styled for `width`.
+    fn transcript_tail(&self, width: usize, max_rows: usize) -> Vec<String> {
+        if max_rows == 0 {
+            return Vec::new();
         }
-        text
+        let mut rows: Vec<String> = Vec::new();
+        for line in self.transcript_styled.iter().rev() {
+            let mut wrapped = wrap_styled(line, width);
+            wrapped.reverse();
+            for row in wrapped {
+                rows.push(row);
+                if rows.len() >= max_rows {
+                    break;
+                }
+            }
+            if rows.len() >= max_rows {
+                break;
+            }
+        }
+        rows.reverse();
+        rows
+    }
+
+    fn resize_sequence(&mut self) -> String {
+        let (width, height) = self.terminal_size();
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|panel| panel.width == width && panel.height == height)
+        {
+            return String::new();
+        }
+        let layout = self.frame_layout(width, height);
+        let mut out = String::new();
+        for row in 1..=layout.top {
+            out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+        }
+        if layout.top == 0 {
+            out.push_str("\x1b[r");
+        } else {
+            out.push_str(&format!("\x1b[1;{}r", layout.top));
+        }
+        self.region_top = layout.top;
+        self.pending_wrap = false;
+        self.drawn = None;
+        if layout.top > 0 {
+            let rows = self.transcript_tail(width, layout.top - 1);
+            for (index, row) in rows.iter().enumerate() {
+                out.push_str(&format!("\x1b[{};1H\x1b[2K{row}", index + 1));
+            }
+            let count = rows.len();
+            self.transcript_pos = (count, 0);
+            self.transcript_rows = count;
+        } else {
+            self.transcript_pos = (0, 0);
+            self.transcript_rows = 0;
+        }
+        out.push_str(&self.render_panel(width, height));
+        out
+    }
+
+    /// Paints the bottom block for `width` x `height` as one synchronized
+    /// frame, writing only the rows that differ from the last frame. Returns
+    /// an empty string when nothing changed.
+    fn render_panel(&mut self, width: usize, height: usize) -> String {
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|panel| panel.width != width || panel.height != height)
+        {
+            return self.resize_sequence();
+        }
+        let layout = self.frame_layout(width, height);
+        let block_top = height.saturating_sub(layout.rows.len()) + 1;
+        let prev = self.drawn.take();
+        let old_top = self.region_top;
+        let mut region_seq = String::new();
+        if layout.top != old_top {
+            if old_top > 0 && layout.top < old_top {
+                let target = layout.top.saturating_sub(1);
+                let scroll = self.transcript_pos.0.saturating_sub(target);
+                if scroll > 0 {
+                    region_seq.push_str(&format!("\x1b[{old_top};1H"));
+                    for _ in 0..scroll {
+                        region_seq.push_str("\r\n");
+                    }
+                    self.transcript_pos.0 -= scroll;
+                    self.transcript_rows = self.transcript_rows.saturating_sub(scroll);
+                    if self.transcript_pos.1 == 0 && !self.pending_wrap {
+                        self.transcript_rows = self.transcript_pos.0;
+                    }
+                }
+            }
+            region_seq.push_str(&self.install_region(width, height));
+            if layout.top > 0 {
+                if self.transcript_pos.0 >= layout.top {
+                    self.transcript_pos = (layout.top - 1, 0);
+                    self.pending_wrap = false;
+                    self.transcript_rows = self.transcript_pos.0;
+                }
+                self.transcript_rows = self.transcript_rows.min(layout.top);
+            } else {
+                self.transcript_pos = (0, 0);
+                self.transcript_rows = 0;
+                self.pending_wrap = false;
+            }
+        }
+        let same_geometry = prev.as_ref().is_some_and(|panel| {
+            panel.width == width && panel.height == height && panel.top == layout.top
+        });
+        let mut body = String::new();
+        let mut rows_changed = false;
+        for (index, row) in layout.rows.iter().enumerate() {
+            let previous = if same_geometry {
+                prev.as_ref().and_then(|panel| panel.rows.get(index))
+            } else {
+                None
+            };
+            if previous != Some(row) {
+                body.push_str(&format!("\x1b[{};1H\x1b[2K", block_top + index));
+                body.push_str(row);
+                rows_changed = true;
+            }
+        }
+        let cursor_seq = if layout.hidden {
+            "\x1b[?25l".to_owned()
+        } else if let Some((row, column)) = layout.cursor {
+            format!("\x1b[{};{}H\x1b[?25h", block_top + row, column + 1)
+        } else {
+            "\x1b[?25l".to_owned()
+        };
+        let cursor_changed = prev.as_ref().is_none_or(|panel| {
+            panel.cursor != layout.cursor
+                || panel.hidden != layout.hidden
+                || panel.width != width
+                || panel.height != height
+                || panel.top != layout.top
+        });
+        let panel = DrawnPanel {
+            width,
+            height,
+            top: layout.top,
+            rows: layout.rows,
+            cursor: layout.cursor,
+            hidden: layout.hidden,
+        };
+        if !rows_changed && !cursor_changed && region_seq.is_empty() {
+            self.drawn = Some(panel);
+            return String::new();
+        }
+        let mut out = String::from("\x1b[?2026h");
+        out.push_str(&region_seq);
+        out.push_str(&body);
+        if rows_changed || cursor_changed || !region_seq.is_empty() {
+            out.push_str(&cursor_seq);
+        }
+        out.push_str("\x1b[?2026l");
+        self.drawn = Some(panel);
+        out
     }
 
     fn styled_status_left(&self, left: &str) -> String {
@@ -1316,24 +1849,25 @@ impl Tui {
         }
     }
 
+    fn terminal_width(&self) -> usize {
+        self.terminal_size().0
+    }
+
     pub fn status_line(&self) -> String {
         self.status_line_with_width(self.terminal_width()).0
     }
 
-    fn write_turn_line(&mut self, converted: &str) {
-        self.clear_footer();
-        if self.stream_col > 0 {
-            self.write_out("\r\n");
-            self.stream_col = 0;
+    fn record_styled(&mut self, plain: &str, styled: &str) {
+        let styled_lines: Vec<&str> = styled.split('\n').collect();
+        for (index, line) in plain.split('\n').enumerate() {
+            self.transcript.push(sanitize_line(line));
+            let styled_line = styled_lines.get(index).copied().unwrap_or(line);
+            self.transcript_styled.push(sanitize_styled(styled_line));
         }
-        self.write_out(&format!("{converted}\r\n"));
-        self.draw_footer();
     }
 
     fn record_text(&mut self, text: &str) {
-        for line in text.split('\n') {
-            self.transcript.push(sanitize_line(line));
-        }
+        self.record_styled(text, text);
     }
 
     fn record_stream(&mut self, rendered: &str) {
@@ -1341,118 +1875,103 @@ impl Tui {
             return;
         }
         let text = rendered.strip_suffix('\n').unwrap_or(rendered);
-        for line in text.split('\n') {
-            self.transcript.push(sanitize_line(line));
-        }
+        self.record_styled(text, text);
     }
 
     pub fn print_line(&mut self, text: &str) {
         self.record_text(text);
-        let converted = text.replace('\n', "\r\n");
-        if self.turn_active {
-            self.write_turn_line(&converted);
-            return;
-        }
-        self.clear_live();
-        self.write_out(&format!("{converted}\r\n"));
+        self.write_transcript(&format!("{text}\n"));
     }
 
     pub fn print_styled(&mut self, text: &str, color: Option<Rgb>) {
-        self.record_text(text);
-        let converted = text.replace('\n', "\r\n");
-        if self.turn_active {
-            self.write_turn_line(&paint(&converted, color));
-            return;
-        }
-        self.clear_live();
-        self.write_out(&format!("{}\r\n", paint(&converted, color)));
+        let styled = text
+            .split('\n')
+            .map(|line| paint(line, color))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.record_styled(text, &styled);
+        self.write_transcript(&format!("{styled}\n"));
     }
 
     pub fn stream_chunk(&mut self, text: &str) {
-        if self.turn_active {
-            self.clear_footer();
-            let rendered = self.markdown.feed(text, &self.theme);
-            self.record_stream(&rendered);
-            if !rendered.is_empty() {
-                let width = self.terminal_width().max(1);
-                let converted = self.advance_stream(&rendered, width);
-                self.write_out(&converted);
-            }
-            self.draw_footer();
-            return;
-        }
-        self.clear_live();
         let rendered = self.markdown.feed(text, &self.theme);
         self.record_stream(&rendered);
-        let converted = rendered.replace('\n', "\r\n");
-        self.write_out(&converted);
+        if !rendered.is_empty() {
+            self.write_transcript(&rendered);
+        }
     }
 
     pub fn end_stream(&mut self) {
-        if self.turn_active {
-            self.clear_footer();
-            let flushed = self.markdown.flush(&self.theme);
-            self.record_stream(&flushed);
-            if !flushed.is_empty() {
-                let width = self.terminal_width().max(1);
-                let converted = self.advance_stream(&flushed, width);
-                self.write_out(&converted);
-            }
-            if self.stream_col > 0 {
-                self.write_out("\r\n");
-                self.stream_col = 0;
-            }
-            self.draw_footer();
-            return;
-        }
         let flushed = self.markdown.flush(&self.theme);
         self.record_stream(&flushed);
         if !flushed.is_empty() {
-            self.write_out(&flushed.replace('\n', "\r\n"));
+            self.write_transcript(&flushed);
+        }
+        if self.turn_active && (self.transcript_pos.1 != 0 || self.pending_wrap) {
+            self.write_transcript("\n");
         }
     }
 
+    fn show_modal(&mut self, lines: Vec<String>, cursor: Option<usize>) {
+        self.modal_lines = Some(lines);
+        self.modal_cursor = cursor;
+        self.draw_live();
+    }
+
+    fn close_modal(&mut self) {
+        self.modal_lines = None;
+        self.modal_cursor = None;
+        self.draw_live();
+    }
+
     pub fn confirm(&mut self, prompt: &str) -> bool {
-        let had_footer = self.footer_drawn;
-        self.clear_footer();
-        self.clear_live();
-        if self.raw {
-            let _ = disable_raw_mode();
+        if !self.raw {
+            let mut out = stdout();
+            let _ = write!(out, "{prompt} [y/N] ");
+            let _ = out.flush();
+            let mut line = String::new();
+            let _ = stdin().read_line(&mut line);
+            return matches!(line.trim().chars().next(), Some('y' | 'Y'));
         }
+        let width = self.terminal_width().max(1);
+        let text = format!("{prompt} [y/N] ");
+        let (clipped, cells) = truncate_cells(&text, width);
+        self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
+        let _ = disable_raw_mode();
         let mut out = stdout();
-        let _ = write!(out, "{prompt} [y/N] ");
         let _ = out.flush();
         let mut line = String::new();
         let _ = stdin().read_line(&mut line);
-        if self.raw {
-            let _ = enable_raw_mode();
-        }
-        self.stream_col = 0;
-        if had_footer {
-            self.draw_footer();
-        }
+        let _ = enable_raw_mode();
+        self.close_modal();
         matches!(line.trim().chars().next(), Some('y' | 'Y'))
     }
 
     pub fn ask_text(&mut self, prompt: &str) -> Option<String> {
-        let had_footer = self.footer_drawn;
-        self.clear_footer();
-        self.clear_live();
-        if self.raw {
-            let _ = disable_raw_mode();
+        if !self.raw {
+            let mut out = stdout();
+            let _ = write!(out, "{prompt}: ");
+            let _ = out.flush();
+            let mut line = String::new();
+            let _ = stdin().read_line(&mut line);
+            let answer = line.trim().to_owned();
+            return if answer.is_empty() {
+                None
+            } else {
+                Some(answer)
+            };
         }
+        let width = self.terminal_width().max(1);
+        let text = format!("{prompt}: ");
+        let (clipped, cells) = truncate_cells(&text, width);
+        self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
+        let _ = disable_raw_mode();
         let mut out = stdout();
-        let _ = write!(out, "{prompt}: ");
         let _ = out.flush();
         let mut line = String::new();
         let _ = stdin().read_line(&mut line);
-        if self.raw {
-            let _ = enable_raw_mode();
-        }
-        self.stream_col = 0;
-        if had_footer {
-            self.draw_footer();
-        }
+        let _ = enable_raw_mode();
+        self.close_modal();
         let answer = line.trim().to_owned();
         if answer.is_empty() {
             None
@@ -1503,35 +2022,6 @@ impl Tui {
         lines
     }
 
-    fn draw_chooser(
-        &mut self,
-        title: &str,
-        message: &str,
-        options: &[String],
-        selected: usize,
-        width: usize,
-        highlights: Option<&[Vec<(usize, usize)>]>,
-    ) -> usize {
-        let lines = self.chooser_lines(title, message, options, selected, width, highlights);
-        let mut out = String::new();
-        for line in &lines {
-            out.push_str(&format!("\r{line}\x1b[K\r\n"));
-        }
-        self.write_out(&out);
-        lines.len()
-    }
-
-    fn clear_drawn(&mut self, lines: usize) {
-        let mut out = Vec::new();
-        let _ = execute!(
-            out,
-            MoveUp(lines.min(u16::MAX as usize) as u16),
-            MoveToColumn(0),
-            Clear(ClearType::FromCursorDown)
-        );
-        self.write_out(&String::from_utf8_lossy(&out));
-    }
-
     pub fn choose(&mut self, title: &str, message: &str, options: &[String]) -> Option<usize> {
         self.choose_highlighted(title, message, options, None)
     }
@@ -1546,22 +2036,26 @@ impl Tui {
         if options.is_empty() {
             return None;
         }
-        let had_footer = self.footer_drawn;
-        self.clear_footer();
-        self.clear_live();
         let width = self.terminal_width().max(1);
         let mut selected = 0usize;
-        let mut drawn = self.draw_chooser(title, message, options, selected, width, highlights);
+        self.show_modal(
+            self.chooser_lines(title, message, options, selected, width, highlights),
+            None,
+        );
         let opened = Instant::now();
         let result = loop {
             let mut keys = Vec::new();
             let mut wait = Duration::from_millis(50);
             while event::poll(wait).unwrap_or(false) {
-                if let Ok(Event::Key(key)) = event::read()
-                    && key.kind != KeyEventKind::Release
-                {
-                    keys.push(key);
-                    wait = Duration::from_millis(25);
+                match event::read() {
+                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                        keys.push(key);
+                        wait = Duration::from_millis(25);
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        self.resize();
+                    }
+                    _ => {}
                 }
             }
             let Some(key) = keys.first().copied() else {
@@ -1586,13 +2080,13 @@ impl Tui {
                 ChooseAction::Cancel => break None,
                 ChooseAction::None => continue,
             }
-            self.clear_drawn(drawn);
-            drawn = self.draw_chooser(title, message, options, selected, width, highlights);
+            let width = self.terminal_width().max(1);
+            self.show_modal(
+                self.chooser_lines(title, message, options, selected, width, highlights),
+                None,
+            );
         };
-        self.clear_drawn(drawn);
-        if had_footer {
-            self.draw_footer();
-        }
+        self.close_modal();
         result
     }
 
@@ -1664,16 +2158,6 @@ impl Tui {
         lines
     }
 
-    fn draw_picker(&mut self, state: &PickerState, width: usize) -> usize {
-        let lines = self.picker_lines(state, width);
-        let mut out = String::new();
-        for line in &lines {
-            out.push_str(&format!("\r{line}\x1b[K\r\n"));
-        }
-        self.write_out(&out);
-        lines.len()
-    }
-
     /// Interactive list with a live filter: typing narrows the items, Up/Down
     /// (and PageUp/PageDown) move, Enter returns the index into `items`, Esc
     /// cancels. Returns `None` when `items` is empty.
@@ -1687,17 +2171,15 @@ impl Tui {
         if items.is_empty() {
             return None;
         }
-        let had_footer = self.footer_drawn;
-        self.clear_footer();
-        self.clear_live();
         let width = self.terminal_width().max(1);
         let mut state = PickerState::new(title, message, items, initial_query);
-        let mut drawn = self.draw_picker(&state, width);
+        self.show_modal(self.picker_lines(&state, width), None);
         let result = loop {
             let key = loop {
                 if event::poll(Duration::from_millis(50)).unwrap_or(false) {
                     match event::read() {
                         Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
+                        Ok(Event::Resize(_, _)) => self.resize(),
                         _ => {}
                     }
                 }
@@ -1706,15 +2188,12 @@ impl Tui {
                 PickerOutcome::Cancelled => break None,
                 PickerOutcome::Selected(index) => break Some(index),
                 PickerOutcome::Continue => {
-                    self.clear_drawn(drawn);
-                    drawn = self.draw_picker(&state, width);
+                    let width = self.terminal_width().max(1);
+                    self.show_modal(self.picker_lines(&state, width), None);
                 }
             }
         };
-        self.clear_drawn(drawn);
-        if had_footer {
-            self.draw_footer();
-        }
+        self.close_modal();
         result
     }
 
@@ -1807,9 +2286,9 @@ impl Tui {
     /// screen. PageUp opens it scrolled up one page; Ctrl+F opens the search
     /// prompt. Esc returns to the prompt.
     pub fn browse_transcript(&mut self, start_search: bool, scroll_up: bool) {
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        let mut width = (cols as usize).max(1);
-        let mut height = (rows as usize).max(1);
+        let (width, height) = self.terminal_size();
+        let mut width = width.max(1);
+        let mut height = height.max(1);
         let mut view =
             TranscriptView::new(&self.transcript, width, height.saturating_sub(2).max(1));
         view.offset = view.max_offset();
@@ -1843,6 +2322,43 @@ impl Tui {
         let mut screen = stdout();
         let _ = execute!(screen, Show, LeaveAlternateScreen);
         let _ = screen.flush();
+        self.restore_panel();
+    }
+
+    /// Restores the scroll region and the panel after the alternate screen
+    /// (the pager) handed the terminal back.
+    fn restore_panel(&mut self) {
+        let (width, height) = self.terminal_size();
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|panel| panel.width != width || panel.height != height)
+        {
+            // A resize happened while the pager owned the screen: clear the
+            // stale region rows and repaint the transcript at the new width.
+            self.region_top = 0;
+            self.drawn = None;
+            let sequence = self.resize_sequence();
+            if !sequence.is_empty() {
+                self.write_out(&sequence);
+            }
+            return;
+        }
+        let layout = self.frame_layout(width, height);
+        if layout.top > 0 {
+            if self.transcript_pos.0 >= layout.top {
+                self.transcript_pos = (layout.top - 1, 0);
+                self.pending_wrap = false;
+                self.transcript_rows = self.transcript_pos.0;
+            }
+            self.transcript_rows = self.transcript_rows.min(layout.top);
+        }
+        self.region_top = 0;
+        self.drawn = None;
+        let sequence = self.render_panel(width, height);
+        if !sequence.is_empty() {
+            self.write_out(&sequence);
+        }
     }
 
     pub fn set_input_hint(&mut self, hint: &str) {
@@ -1851,13 +2367,6 @@ impl Tui {
 
     pub fn completion(&self) -> Option<&CompletionState> {
         self.completion.as_ref()
-    }
-
-    fn overlay_rows(&self) -> usize {
-        self.completion
-            .as_ref()
-            .map(|state| state.items.len().min(COMPLETION_VISIBLE))
-            .unwrap_or(0)
     }
 
     fn overlay_lines(&self, width: usize) -> Vec<String> {
@@ -2521,18 +3030,33 @@ mod tests {
         }
     }
 
+    fn panel_text(tui: &Tui, width: usize, height: usize) -> String {
+        tui.frame_layout(width, height).rows.join("\n")
+    }
+
     #[test]
-    fn stream_tracks_wrapping_and_normalizes_a_full_row() {
+    fn transcript_output_wraps_and_never_leaves_the_region() {
         let mut tui = Tui::new();
-        let out = tui.advance_stream("абвгд", 5);
-        assert_eq!(out, "абвгд\r\n");
-        assert_eq!(tui.stream_col, 0);
-        let out = tui.advance_stream("абвгде", 5);
-        assert_eq!(out, "абвгде");
-        assert_eq!(tui.stream_col, 1);
-        let out = tui.advance_stream("a\nb", 8);
-        assert_eq!(out, "a\r\nb");
-        assert_eq!(tui.stream_col, 1);
+        tui.size = Some((10, 6));
+        tui.region_top = 4;
+        tui.transcript_pos = (0, 0);
+        let out = tui.emit_transcript("абвгд", 5, 4);
+        assert!(out.contains("\x1b[1;1H"), "{out:?}");
+        assert!(!out.contains("\r\n"), "{out:?}");
+        assert_eq!(tui.transcript_pos, (0, 5));
+        let out = tui.emit_transcript("е", 5, 4);
+        assert!(out.contains("\r\n"), "{out:?}");
+        assert_eq!(tui.transcript_pos, (1, 1));
+        let out = tui.emit_transcript("a\nb", 8, 4);
+        assert!(out.contains("a\r\n\x1b[Kb"), "{out:?}");
+        assert_eq!(tui.transcript_pos, (2, 1));
+        // at the bottom of the region new lines scroll the region instead of
+        // writing past it
+        tui.transcript_pos = (3, 0);
+        tui.pending_wrap = false;
+        let out = tui.emit_transcript("x\ny\n", 8, 4);
+        assert!(!out.contains("\x1b[5;"), "{out:?}");
+        assert_eq!(tui.transcript_pos, (3, 0));
     }
 
     #[test]
@@ -2880,24 +3404,39 @@ mod tests {
     }
 
     #[test]
-    fn the_live_region_stays_on_the_status_row_while_typing() {
+    fn typing_repaints_the_input_without_clearing_the_screen() {
         let mut tui = Tui::new();
-        tui.status = "agent status".to_owned();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        let _ = tui.render_panel(80, 24);
         for ch in "ыыыыы".chars() {
             tui.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
-            let clear = tui.live_clear_sequence(&tui.live_layout(80));
+            let draw = tui.render_panel(80, 24);
+            assert!(!draw.contains("\x1b[J"), "no full clear on a key: {draw:?}");
+            assert!(!draw.contains("\x1b[2J"), "{draw:?}");
+            assert!(draw.starts_with("\x1b[?2026h"), "{draw:?}");
+            assert!(draw.ends_with("\x1b[?2026l"), "{draw:?}");
+            assert!(!draw.contains("\x1b[1A"), "{draw:?}");
+            assert_eq!(
+                draw.matches("\x1b[2K").count(),
+                1,
+                "only the input row is cleared and repainted: {draw:?}"
+            );
+            assert!(draw.contains("\x1b[23;1H\x1b[2K"), "{draw:?}");
+            assert!(draw.contains('ы'), "{draw:?}");
+            assert!(!draw.contains("agent 0.8.0"), "{draw:?}");
+            let layout = tui.frame_layout(80, 24);
             assert!(
-                clear.contains("\x1b[1A"),
-                "the clear moves up one row to the status line: {clear:?}"
+                layout.rows[layout.rows.len() - 2].contains('ы'),
+                "the input is the row above the model row: {layout:?}"
             );
             assert!(
-                !clear.contains("\x1b[2A"),
-                "the clear must not climb above the status line: {clear:?}"
+                layout.rows[layout.rows.len() - 1].contains("agent 0.8.0"),
+                "the model row is the bottom row: {layout:?}"
             );
-            let draw = tui.live_draw_sequence(80);
-            assert!(
-                !draw.contains("\x1b[1A"),
-                "draw stays on its rows: {draw:?}"
+            assert_eq!(
+                layout.cursor.map(|cursor| cursor.0),
+                Some(layout.rows.len() - 2)
             );
         }
     }
@@ -2905,34 +3444,41 @@ mod tests {
     #[test]
     fn live_layout_tracks_wrapped_and_multiline_input() {
         let mut tui = Tui::new();
+        tui.size = Some((80, 24));
         type_text(&mut tui, "привет");
-        let layout = tui.live_layout(80);
-        assert_eq!((layout.cursor_row, layout.cursor_column), (0, 8));
-        assert_eq!(layout.rows, 1);
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.cursor, Some((0, 8)));
+        assert_eq!(layout.rows.len(), 2, "one input row above the model row");
 
         tui.input = "1234567890123".to_owned();
         tui.cursor = 13;
-        let layout = tui.live_layout(10);
-        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 5));
-        assert_eq!(layout.rows, 2);
-        assert!(
-            tui.live_clear_sequence(&tui.live_layout(10))
-                .contains("\x1b[2A")
-        );
+        let layout = tui.frame_layout(10, 24);
+        assert_eq!(layout.rows.len(), 3, "two input rows above the model row");
+        assert_eq!(layout.cursor, Some((1, 5)));
+        assert!(layout.rows[0].contains("> 12345678"), "{layout:?}");
+        assert!(layout.rows[1].contains("90123"), "{layout:?}");
 
         tui.input = "ab\ncd".to_owned();
         tui.cursor = 5;
-        let layout = tui.live_layout(80);
-        assert_eq!((layout.cursor_row, layout.cursor_column), (1, 2));
-        assert_eq!(layout.rows, 2);
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.cursor, Some((1, 2)));
+        assert_eq!(layout.rows.len(), 3);
         tui.cursor = 1;
-        let layout = tui.live_layout(80);
-        assert_eq!((layout.cursor_row, layout.cursor_column), (0, 3));
-        assert!(
-            tui.live_clear_sequence(&tui.live_layout(80))
-                .contains("\x1b[1A")
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.cursor, Some((0, 3)));
+
+        let lines: Vec<String> = (0..20).map(|index| format!("row{index}")).collect();
+        tui.input = lines.join("\n");
+        tui.cursor = tui.input.chars().count();
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(
+            layout.rows.len(),
+            8 + 1,
+            "input is capped at eight rows plus the model row"
         );
-        assert!(tui.live_draw_sequence(80).contains("\x1b[1A"));
+        let (row, _) = layout.cursor.unwrap();
+        assert!(row < layout.rows.len() - 1);
+        assert!(layout.rows[row].contains("row19"), "{layout:?}");
     }
 
     #[test]
@@ -2984,33 +3530,44 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_phase_and_survives_a_narrow_terminal() {
+    fn phase_row_replaces_the_input_and_survives_a_narrow_terminal() {
         let mut tui = Tui::new();
+        tui.size = Some((80, 24));
         tui.status = "agent 0.2.0 · p/m · exec".to_owned();
-        let plain = tui.footer_line(80);
-        assert!(plain.contains("agent 0.2.0"));
+        let plain = tui.frame_layout(80, 24);
+        assert!(plain.rows.last().unwrap().contains("agent 0.2.0"));
+        assert!(plain.rows[plain.rows.len() - 2].contains("> "));
         tui.set_phase("running shell");
-        let with_phase = tui.footer_line(80);
-        assert!(with_phase.contains("running shell…"), "{with_phase}");
-        assert!(with_phase.contains("agent 0.2.0"), "{with_phase}");
-        let narrow = tui.footer_line(5);
-        assert!(narrow.contains("running") || narrow.contains('…'));
+        let with_phase = tui.frame_layout(80, 24);
+        assert!(
+            with_phase.rows[with_phase.rows.len() - 2].contains("running shell…"),
+            "{with_phase:?}"
+        );
+        assert!(with_phase.rows.last().unwrap().contains("agent 0.2.0"));
+        assert!(with_phase.hidden);
+        let narrow = tui.frame_layout(5, 24);
+        let row = strip_ansi(&narrow.rows[narrow.rows.len() - 2]);
+        assert!(row.chars().map(char_width).sum::<usize>() <= 5, "{row:?}");
         tui.clear_phase();
-        assert!(!tui.footer_line(80).contains("running shell"));
+        let idle = tui.frame_layout(80, 24);
+        assert!(!idle.rows[idle.rows.len() - 2].contains("running shell"));
         let mut tui = Tui::new();
         tui.input = "hi".to_owned();
         tui.cursor = 2;
         for width in 0..5 {
-            let _ = tui.live_draw_sequence(width);
-            let _ = tui.live_clear_sequence(&tui.live_layout(width));
-            let _ = tui.footer_line(width);
+            let _ = tui.render_panel(width, 24);
+            let _ = tui.frame_layout(width, 24);
             let _ = tui.status_line_with_width(width);
+        }
+        for height in 0..4 {
+            let _ = tui.frame_layout(80, height);
         }
     }
 
     #[test]
-    fn footer_keeps_background_badge_before_the_status_during_a_phase() {
+    fn model_row_keeps_background_badges_during_a_phase() {
         let mut tui = Tui::new();
+        tui.size = Some((120, 24));
         tui.status = "agent 0.3.2 · fixture2/fixture-model-2 · exec".to_owned();
         tui.status_right = vec![
             "tokens 10/20".to_owned(),
@@ -3022,18 +3579,21 @@ mod tests {
             "agents 2".to_owned(),
         ];
         tui.set_phase("thinking");
-        let line = tui.footer_line(70);
+        let layout = tui.frame_layout(120, 24);
+        let phase = &layout.rows[layout.rows.len() - 2];
+        assert!(phase.contains("thinking…"), "{phase}");
+        let line = layout.rows.last().unwrap();
         let badge = line.find("bg 1").unwrap_or_else(|| panic!("{line}"));
         let agents = line.find("agents 2").unwrap_or_else(|| panic!("{line}"));
         let status = line.find("agent 0.3.2").unwrap_or_else(|| panic!("{line}"));
-        assert!(line.contains("thinking…"), "{line}");
-        assert!(badge < status, "{line}");
-        assert!(agents < status, "{line}");
+        assert!(badge > status, "{line}");
+        assert!(agents > status, "{line}");
         assert!(badge < agents, "{line}");
         assert_eq!(line.matches("bg 1").count(), 1, "{line}");
         assert_eq!(line.matches("agents 2").count(), 1, "{line}");
         tui.clear_phase();
-        let idle = tui.footer_line(140);
+        let idle = tui.frame_layout(140, 24);
+        let idle = idle.rows.last().unwrap();
         assert!(idle.contains("bg 1"), "{idle}");
         assert!(idle.contains("agents 2"), "{idle}");
         assert!(
@@ -3209,52 +3769,463 @@ mod tests {
     }
 
     #[test]
-    fn overlay_rows_extend_the_live_region_above_the_status() {
+    fn completion_overlay_sits_above_the_input_and_shrinks_the_region() {
         let mut tui = Tui::new();
+        tui.size = Some((80, 24));
         type_text(&mut tui, "/");
-        let layout = tui.live_layout(80);
-        assert_eq!(layout.overlay_rows, COMPLETION_VISIBLE);
-        let draw = tui.live_draw_sequence(80);
-        assert!(draw.contains("/model"), "{draw}");
-        let clear = tui.live_clear_sequence(&layout);
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.rows.len(), COMPLETION_VISIBLE + 2);
+        assert_eq!(layout.top, 24 - COMPLETION_VISIBLE - 2);
+        assert!(layout.rows[0].contains("/model"), "{layout:?}");
         assert!(
-            clear.contains(&format!("\x1b[{}A", 1 + layout.overlay_rows)),
-            "{clear:?}"
+            layout.rows[COMPLETION_VISIBLE].contains("> /"),
+            "{layout:?}"
         );
+        let draw = tui.render_panel(80, 24);
+        assert!(draw.contains("/model"), "{draw}");
         tui.input = "/model ".to_owned();
         tui.cursor = 7;
         tui.providers = vec!["a".to_owned()];
         tui.refresh_completion();
-        let layout = tui.live_layout(80);
-        assert_eq!(layout.overlay_rows, 1);
-        let draw = tui.live_draw_sequence(80);
-        assert!(draw.contains("provider"), "{draw}");
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.rows.len(), 3);
+        assert!(layout.rows[0].contains("provider"), "{layout:?}");
     }
 
     #[test]
-    fn clear_erases_the_overlay_rows_that_were_actually_drawn() {
+    fn pager_exit_restores_the_region_and_repaints_the_panel() {
         let mut tui = Tui::new();
-        type_text(&mut tui, "/");
-        let draw = tui.draw_frame(80);
-        assert!(draw.contains("/model"), "{draw}");
-        assert_eq!(tui.drawn_layout.unwrap().overlay_rows, COMPLETION_VISIBLE);
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("one\ntwo");
+        tui.transcript_pos = (2, 0);
+        tui.transcript_rows = 2;
+        let _ = tui.render_panel(80, 24);
+        // What the alternate screen leaves behind: region and panel forgotten.
+        tui.region_top = 0;
+        tui.drawn = None;
+        tui.restore_panel();
+        assert_eq!(tui.region_top, 22);
+        assert_eq!(
+            tui.transcript_pos,
+            (2, 0),
+            "the transcript continues where it stopped, not at the bottom"
+        );
+        assert_eq!(tui.transcript_rows, 2);
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.top, 22);
+        assert!(panel.rows.last().unwrap().contains("agent 0.8.0"));
+    }
 
-        // The list shrinks after a filter narrows it.
-        type_text(&mut tui, "mo");
-        assert_eq!(tui.live_layout(80).overlay_rows, 1);
-        let clear = tui.clear_frame().unwrap();
+    #[test]
+    fn panel_diff_skips_unchanged_rows() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        type_text(&mut tui, "hi");
+        let first = tui.render_panel(80, 24);
+        assert!(first.contains("agent 0.8.0"), "{first}");
         assert!(
-            clear.contains(&format!("\x1b[{}A", 1 + COMPLETION_VISIBLE)),
-            "the clear must cover the six rows drawn earlier: {clear:?}"
+            first.contains("\x1b[1;22r"),
+            "the region ends above the panel: {first:?}"
+        );
+        assert_eq!(
+            tui.render_panel(80, 24),
+            "",
+            "unchanged frame is not written"
+        );
+        type_text(&mut tui, "!");
+        let frame = tui.render_panel(80, 24);
+        assert!(!frame.contains("\x1b[J"), "{frame:?}");
+        assert_eq!(
+            frame.matches("\x1b[2K").count(),
+            1,
+            "only the input row is cleared and repainted: {frame:?}"
+        );
+        assert!(frame.contains("\x1b[23;1H\x1b[2K> hi!"), "{frame:?}");
+        assert!(
+            !frame.contains("agent 0.8.0"),
+            "the model row stays untouched: {frame:?}"
+        );
+        assert!(
+            frame.contains("\x1b[23;1H"),
+            "the input row is above the bottom model row: {frame:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_rows_shrink_and_clear_when_the_list_narrows() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        type_text(&mut tui, "/");
+        let first = tui.render_panel(80, 24);
+        assert!(first.contains("/model"), "{first}");
+        assert!(first.contains("\x1b[1;16r"), "{first:?}");
+        assert_eq!(
+            tui.drawn.as_ref().unwrap().rows.len(),
+            COMPLETION_VISIBLE + 2
+        );
+        assert_eq!(tui.drawn.as_ref().unwrap().top, 24 - COMPLETION_VISIBLE - 2);
+        type_text(&mut tui, "mo");
+        let frame = tui.render_panel(80, 24);
+        assert!(
+            frame.contains("\x1b[1;21r"),
+            "the region grows back: {frame:?}"
+        );
+        assert!(
+            frame.contains("\x1b[2K"),
+            "freed rows are cleared: {frame:?}"
+        );
+        assert_eq!(tui.drawn.as_ref().unwrap().rows.len(), 3);
+        assert_eq!(tui.drawn.as_ref().unwrap().top, 21);
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        let frame = tui.render_panel(80, 24);
+        assert!(frame.contains("\x1b[1;22r"), "{frame:?}");
+        assert_eq!(tui.drawn.as_ref().unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_region_after_a_resize_is_repainted_in_full() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("alpha\nbeta");
+        tui.transcript_pos = (2, 0);
+        tui.transcript_rows = 2;
+        let _ = tui.render_panel(80, 24);
+        // The terminal changed size but no resize event was handled yet: the
+        // next frame must not paint the new size into the old region.
+        tui.size = Some((40, 10));
+        let frame = tui.render_panel(40, 10);
+        assert!(frame.contains("\x1b[1;8r"), "{frame:?}");
+        assert!(
+            frame.contains("\x1b[7;1H\x1b[2K") && frame.contains("\x1b[8;1H\x1b[2K"),
+            "stale rows are cleared: {frame:?}"
+        );
+        assert!(
+            frame.contains("alpha") && frame.contains("beta"),
+            "{frame:?}"
+        );
+        assert_eq!(tui.region_top, 8);
+        assert_eq!(tui.transcript_pos, (2, 0));
+        assert_eq!(tui.transcript_rows, 2);
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!((panel.width, panel.height, panel.top), (40, 10, 8));
+        assert_eq!(
+            tui.resize_sequence(),
+            "",
+            "a resize after the repaint has nothing left to do"
+        );
+    }
+
+    #[test]
+    fn pager_exit_after_a_resize_clears_stale_rows_and_reflows() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("a line that wraps at the narrower width");
+        tui.transcript_pos = (1, 0);
+        tui.transcript_rows = 1;
+        let _ = tui.render_panel(80, 24);
+        tui.size = Some((20, 8));
+        tui.region_top = 0;
+        tui.restore_panel();
+        assert_eq!(tui.region_top, 6);
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!((panel.width, panel.height, panel.top), (20, 8, 6));
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(
+            tui.transcript_pos,
+            (2, 0),
+            "the tail was reflowed to 2 rows"
+        );
+        assert_eq!(tui.transcript_rows, 2);
+    }
+
+    #[test]
+    fn resize_recomputes_the_region_and_repaints_the_panel() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        type_text(&mut tui, "hi");
+        let _ = tui.render_panel(80, 24);
+        tui.size = Some((40, 10));
+        let sequence = tui.resize_sequence();
+        assert!(sequence.contains("\x1b[1;8r"), "{sequence:?}");
+        assert!(
+            sequence.contains("\x1b[7;1H\x1b[2K") && sequence.contains("\x1b[8;1H\x1b[2K"),
+            "stale panel rows are cleared: {sequence:?}"
+        );
+        assert_eq!(tui.region_top, 8);
+        assert_eq!(tui.transcript_pos, (0, 0));
+        assert_eq!(tui.transcript_rows, 0);
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(panel.width, 40);
+        assert_eq!(panel.height, 10);
+        assert_eq!(panel.top, 8);
+        assert!(
+            sequence.contains("\x1b[9;1H"),
+            "the panel moved to the bottom: {sequence:?}"
+        );
+    }
+
+    #[test]
+    fn resize_keeps_a_short_transcript_in_place_and_reflows_the_width() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.record_text("alpha\nbeta\ngamma");
+        tui.transcript_pos = (3, 0);
+        tui.transcript_rows = 3;
+        let _ = tui.render_panel(80, 24);
+
+        tui.size = Some((60, 24));
+        let sequence = tui.resize_sequence();
+        assert_eq!(tui.region_top, 22);
+        assert_eq!(
+            tui.transcript_pos,
+            (3, 0),
+            "a width-only resize keeps the cursor after the transcript"
+        );
+        assert_eq!(tui.transcript_rows, 3);
+        for (index, line) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            let row = format!("\x1b[{};1H\x1b[2K{line}", index + 1);
+            assert!(sequence.contains(&row), "{row:?} missing in {sequence:?}");
+        }
+
+        tui.size = Some((60, 8));
+        let sequence = tui.resize_sequence();
+        assert_eq!(tui.region_top, 6);
+        assert_eq!(tui.transcript_pos, (3, 0));
+        assert_eq!(tui.transcript_rows, 3);
+        assert!(sequence.contains("\x1b[1;6r"), "{sequence:?}");
+    }
+
+    #[test]
+    fn resize_during_a_turn_recomputes_the_region_and_repaints_the_transcript() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("first\nsecond");
+        tui.transcript_pos = (2, 0);
+        tui.transcript_rows = 2;
+        let _ = tui.render_panel(80, 24);
+        tui.begin_turn();
+        let _ = tui.render_panel(80, 24);
+        assert!(
+            tui.drawn.as_ref().unwrap().hidden,
+            "phase row has no cursor"
         );
 
-        // Esc closes the list; the next clear still erases the one-row frame.
-        let _ = tui.draw_frame(80);
+        tui.size = Some((40, 10));
+        let sequence = tui.resize_sequence();
+        assert_eq!(tui.region_top, 8);
+        assert_eq!(tui.transcript_pos, (2, 0));
+        assert_eq!(tui.transcript_rows, 2);
+        assert!(sequence.contains("\x1b[1;8r"), "{sequence:?}");
+        assert!(sequence.contains("first"), "{sequence:?}");
+        assert!(sequence.contains("second"), "{sequence:?}");
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(panel.width, 40);
+        assert_eq!(panel.height, 10);
+        assert_eq!(panel.top, 8);
+        assert!(panel.rows.last().unwrap().contains("agent 0.8.0"));
+        assert!(panel.hidden);
+    }
+
+    #[test]
+    fn modal_rows_expand_the_panel_and_restore_it_on_close() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        let _ = tui.render_panel(80, 24);
+        assert_eq!(tui.drawn.as_ref().unwrap().top, 22);
+        tui.show_modal(
+            vec![
+                "Choose a model".to_owned(),
+                "▸ 1. smol".to_owned(),
+                "  2. slow".to_owned(),
+            ],
+            None,
+        );
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(panel.rows.len(), 4, "three modal rows and the model row");
+        assert_eq!(panel.top, 20);
+        assert!(panel.rows[0].contains("Choose a model"));
+        assert!(panel.rows.last().unwrap().contains("agent 0.8.0"));
+        assert!(panel.hidden);
+        tui.close_modal();
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(
+            panel.rows.len(),
+            2,
+            "the input row and the model row are back"
+        );
+        assert_eq!(panel.top, 22);
+        assert!(panel.rows[0].contains("> "));
+        assert!(!panel.hidden);
+        assert!(panel.cursor.is_some());
+    }
+
+    #[test]
+    fn modal_text_input_cursor_sits_on_the_prompt_row() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        let _ = tui.render_panel(80, 24);
+        tui.show_modal(vec!["Delete file? [y/N] ".to_owned()], Some(20));
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.rows.len(), 2, "prompt row and model row");
+        assert_eq!(
+            layout.cursor,
+            Some((0, 20)),
+            "the cursor belongs on the prompt row, not the model row"
+        );
+        assert!(!layout.hidden);
+        let panel = tui.drawn.as_ref().unwrap();
+        assert_eq!(panel.cursor, Some((0, 20)));
+        assert_eq!(panel.top, 22);
+
+        tui.show_modal(
+            vec![
+                "Choose".to_owned(),
+                "1. one".to_owned(),
+                "2. two".to_owned(),
+            ],
+            Some(4),
+        );
+        let layout = tui.frame_layout(80, 24);
+        assert_eq!(layout.cursor, Some((2, 4)));
+        assert_eq!(layout.rows.len(), 4);
+        tui.close_modal();
+    }
+
+    #[test]
+    fn overlay_and_modal_keep_the_transcript_cursor() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("> first");
+        tui.transcript_pos = (1, 0);
+        tui.transcript_rows = 1;
+        let _ = tui.render_panel(80, 24);
+        type_text(&mut tui, "/");
+        let frame = tui.render_panel(80, 24);
+        assert!(frame.contains("\x1b[1;16r"), "{frame:?}");
+        assert_eq!(tui.transcript_pos, (1, 0), "the overlay must not move it");
+        assert_eq!(tui.transcript_rows, 1);
         tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(tui.live_layout(80).overlay_rows, 0);
-        let clear = tui.clear_frame().unwrap();
-        assert!(clear.contains("\x1b[2A"), "{clear:?}");
-        assert!(tui.drawn_layout.is_none());
+        let frame = tui.render_panel(80, 24);
+        assert!(frame.contains("\x1b[1;22r"), "{frame:?}");
+        assert_eq!(
+            tui.transcript_pos,
+            (1, 0),
+            "closing the overlay must not move it"
+        );
+        assert_eq!(tui.transcript_rows, 1);
+        let out = tui.emit_transcript("> hi\n", 80, tui.region_top);
+        assert!(
+            out.starts_with("\x1b[2;1H"),
+            "the next line continues right below the transcript: {out:?}"
+        );
+        assert_eq!(tui.transcript_pos, (2, 0));
+
+        tui.show_modal(vec!["Confirm?".to_owned(), "1. yes".to_owned()], None);
+        assert_eq!(tui.transcript_pos, (2, 0));
+        assert_eq!(tui.region_top, 21);
+        tui.close_modal();
+        assert_eq!(tui.transcript_pos, (2, 0));
+        assert_eq!(tui.transcript_rows, 2);
+        assert_eq!(tui.region_top, 22);
+    }
+
+    #[test]
+    fn overlay_scrolls_the_transcript_up_instead_of_erasing_it() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        let _ = tui.render_panel(80, 24);
+        let lines: String = (0..30).map(|index| format!("line{index}\n")).collect();
+        let _ = tui.emit_transcript(&lines, 80, 22);
+        assert_eq!(tui.transcript_pos, (21, 0));
+        assert_eq!(tui.transcript_rows, 21);
+        type_text(&mut tui, "/");
+        let frame = tui.render_panel(80, 24);
+        assert!(
+            frame.contains("\x1b[22;1H"),
+            "the old region scrolls up before shrinking: {frame:?}"
+        );
+        assert_eq!(frame.matches("\r\n").count(), 6, "{frame:?}");
+        assert!(frame.contains("\x1b[1;16r"), "{frame:?}");
+        assert_eq!(tui.transcript_pos, (15, 0));
+        assert_eq!(tui.transcript_rows, 15);
+        tui.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        let frame = tui.render_panel(80, 24);
+        assert!(frame.contains("\x1b[1;22r"), "{frame:?}");
+        assert_eq!(tui.transcript_pos, (15, 0));
+        assert_eq!(tui.transcript_rows, 15);
+        let out = tui.emit_transcript("> next\n", 80, tui.region_top);
+        assert!(
+            out.starts_with("\x1b[16;1H"),
+            "the transcript continues at the next row: {out:?}"
+        );
+    }
+
+    #[test]
+    fn leaving_the_tui_prints_the_shell_prompt_below_the_transcript() {
+        let mut tui = Tui::new();
+        tui.size = Some((80, 24));
+        tui.status = "agent 0.8.0 · p/m · exec".to_owned();
+        tui.record_text("> hello");
+        tui.transcript_pos = (1, 0);
+        tui.transcript_rows = 1;
+        let _ = tui.render_panel(80, 24);
+        let sequence = tui.leave_sequence();
+        assert!(sequence.contains("\x1b[23;1H\x1b[J"), "{sequence:?}");
+        assert!(
+            sequence.contains("\x1b[r\x1b[2;1H\x1b[?25h\r\n"),
+            "reset margins, reposition, then newline: {sequence:?}"
+        );
+        assert_eq!(tui.drawn, None);
+    }
+
+    #[test]
+    fn degenerate_width_and_height_keep_rows_and_cursor_inside_the_block() {
+        let mut tui = Tui::new();
+        tui.input = "日".to_owned();
+        tui.cursor = 1;
+        for width in 0..4 {
+            let layout = tui.frame_layout(width, 24);
+            for row in &layout.rows {
+                let used: usize = strip_ansi(row).chars().map(char_width).sum();
+                assert!(used <= width.max(1), "width {width}: {row:?}");
+            }
+        }
+        for height in 1..3 {
+            let layout = tui.frame_layout(80, height);
+            if let Some((row, _)) = layout.cursor {
+                assert!(row < layout.rows.len(), "{layout:?}");
+            }
+            if height == 2 {
+                assert_eq!(
+                    layout.rows.len(),
+                    2,
+                    "the input row and the model row both fit at height 2: {layout:?}"
+                );
+                assert!(layout.cursor.is_some(), "the input cursor stays visible");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_that_wraps_does_not_add_a_second_tab_stop() {
+        let mut tui = Tui::new();
+        tui.transcript_pos = (0, 8);
+        let sequence = tui.emit_transcript("\t", 10, 10);
+        assert_eq!(sequence.matches(' ').count(), 8, "{sequence:?}");
+        assert_eq!(sequence.matches("\r\n\x1b[K").count(), 1, "{sequence:?}");
+        assert_eq!(tui.transcript_pos, (1, 6));
+        assert!(!tui.pending_wrap);
     }
 
     #[test]
@@ -3521,10 +4492,10 @@ mod tests {
     #[test]
     fn placeholder_is_drawn_only_for_empty_input() {
         let mut tui = Tui::new();
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("Enter send"), "{draw}");
         type_text(&mut tui, "x");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(!draw.contains("Enter send"), "{draw}");
     }
 
@@ -3532,14 +4503,14 @@ mod tests {
     fn input_hint_replaces_the_placeholder_until_submit() {
         let mut tui = Tui::new();
         tui.set_input_hint("Describe what to add to the plan");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("Describe what to add to the plan"), "{draw}");
         assert!(!draw.contains("Enter send"), "{draw}");
         type_text(&mut tui, "add tests");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(!draw.contains("Describe what to add to the plan"), "{draw}");
         tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("Enter send"), "{draw}");
         assert!(tui.input_hint.is_none());
     }
@@ -3583,7 +4554,7 @@ mod tests {
     fn paste_with_a_trailing_newline_becomes_a_block() {
         let mut tui = Tui::new();
         tui.paste("hello world\n");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("[paste #1: 2 lines, 12 chars]"), "{draw}");
         assert_eq!(tui.expanded_input(), "hello world\n");
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -3771,7 +4742,7 @@ mod tests {
         assert!(deferred.is_empty());
         let mut tui = Tui::new();
         tui.paste(&merged);
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("[paste #1: 1 line, 600 chars]"), "{draw}");
     }
 
@@ -3804,7 +4775,7 @@ mod tests {
     fn multiline_paste_becomes_a_block_and_needs_confirmation() {
         let mut tui = Tui::new();
         tui.paste("first\nsecond");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(draw.contains("[paste #1: 2 lines, 12 chars]"), "{draw}");
         assert!(!draw.contains("second"), "{draw}");
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -3837,10 +4808,7 @@ mod tests {
         let mut tui = Tui::new();
         let big = "x".repeat(501);
         tui.paste(&big);
-        assert!(
-            tui.live_draw_sequence(80)
-                .contains("[paste #1: 1 line, 501 chars]")
-        );
+        assert!(panel_text(&tui, 80, 24).contains("[paste #1: 1 line, 501 chars]"));
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
             action,
@@ -3858,7 +4826,7 @@ mod tests {
         tui.paste("a\nb");
         type_text(&mut tui, " and ");
         tui.paste("c\nd");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(
             draw.contains("see [paste #1: 2 lines, 3 chars] and [paste #2: 2 lines, 3 chars]"),
             "{draw}"
@@ -3912,13 +4880,10 @@ mod tests {
     fn editing_a_paste_block_is_atomic() {
         let mut tui = Tui::new();
         tui.paste("one\ntwo");
-        assert!(
-            tui.live_draw_sequence(80)
-                .contains("[paste #1: 2 lines, 7 chars]")
-        );
+        assert!(panel_text(&tui, 80, 24).contains("[paste #1: 2 lines, 7 chars]"));
         tui.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
         assert!(tui.input.is_empty());
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(!draw.contains("[paste"), "{draw}");
         type_text(&mut tui, "plain");
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -3950,15 +4915,15 @@ mod tests {
         type_text(&mut tui, "before ");
         tui.paste("one\ntwo");
         type_text(&mut tui, " after");
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(
             draw.contains("before [paste #1: 2 lines, 7 chars] after"),
             "{draw}"
         );
-        let layout = tui.live_layout(80);
+        let layout = tui.frame_layout(80, 24);
         let label_width = "[paste #1: 2 lines, 7 chars]".chars().count();
         assert_eq!(
-            layout.cursor_column,
+            layout.cursor.unwrap().1,
             2 + "before ".len() + label_width + " after".len()
         );
         let action = tui.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -3977,7 +4942,7 @@ mod tests {
         tui.paste("one\ntwo");
         let marker = tui.paste_blocks[0].marker;
         tui.paste(&format!("x{marker}y"));
-        let draw = tui.live_draw_sequence(80);
+        let draw = panel_text(&tui, 80, 24);
         assert!(
             draw.contains("[paste #1: 2 lines, 7 chars][paste #2: 1 line, 3 chars]"),
             "{draw}"
