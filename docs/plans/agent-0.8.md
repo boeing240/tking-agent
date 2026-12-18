@@ -2,8 +2,9 @@
 
 Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
 и UI pinned-input (`docs/plans/pinned-input.md`) сделаны и выпущены в 0.7.3/0.8.0
-(`v0.8.0`, `tking-agent 68d79b4`); T2 `task {category}` сделан
-(`tking-agent 3579b12`, не выпущен); следующий T3.
+(`v0.8.0`, `tking-agent 68d79b4`); T2 `task {category}` (`tking-agent 3579b12`)
+и T3 MCP templates/prompts, LSP symbols/rename (`tking-agent f0cb789`)
+сделаны, не выпущены; следующий `REL-0.8.0`.
 Репозиторий: `boeing240/tking-agent` (план живёт здесь, не в `tking`).
 Источник: инвентаризация `v0.7.0` (`src/*.rs`, README), бэклог
 `agent-capabilities.md` (закрыт 0.4.0–0.7.0) и свежие наблюдения.
@@ -259,7 +260,40 @@ Date: 2026-12-17. Status: in progress — R1, R2, S1, S2, S3, U1, U2, U3, T1
   одна строка описания, тест фонового preloaded, убрана привязка к
   формулировке базового промпта; evidence
   `.omo/evidence/t2-task-category-code-review.md`).
-- `T3` MCP templates/prompts, LSP symbols/rename (P2-14).
+- `T3` MCP templates/prompts, LSP symbols/rename (P2-14). — **сделано**
+  (`tking-agent f0cb789`, не выпущен): MCP-листинги (`mcp_list_resources`,
+  `mcp_list_resource_templates`, `mcp_list_prompts`) идут по `nextCursor`
+  до 20 страниц (пустой курсор — конец); новые инструменты
+  `mcp_list_resource_templates` (`resources/templates/list`, строка
+  `uriTemplate — name (mime): description`), `mcp_list_prompts`
+  (`prompts/list`, аргументы с `(required)`), `mcp_get_prompt`
+  (`prompts/get`; `arguments` — только объект строковых значений, иначе
+  ошибка; блоки `role: text`, image/audio и встроенные ресурсы — сводкой,
+  неизвестный тип — JSON; пустой/отсутствующий `messages` — ошибка или
+  `no prompt messages`; вывод до 16k). LSP: `lsp_document_symbols`
+  (`textDocument/documentSymbol`; вложенные дети с отступом, плоские
+  `SymbolInformation`, виды 1–26, до 100 строк с `… N more`, пусто —
+  `no symbols`) и `lsp_rename` (`textDocument/rename`; пустое имя —
+  ошибка; `documentChanges`/`changes`, ресурсные операции и битые правки
+  отклоняются; пути канонизируются и сливаются по каноническому пути до
+  применения, выход за корень проекта запрещён; UTF-16 позиции и CRLF,
+  пересечения/инверсии — ошибка; запись с откатом уже записанных файлов
+  при сбое; после записи открытые документы пересинхронизируются
+  (`didChange`/`didOpen` + версия); `null` — `no rename edits`).
+  Инструменты прописаны в спецификациях, диспетчере, `is_read_only`
+  (`lsp_rename` — мутация), политиках (`mcp`/`lsp`, read-only по умолчанию
+  allow, `lsp_rename` — ask), отрисовке вызовов и скрыты от субагентов.
+  README обновлён. Тесты: пагинация фикстуры, шаблоны/промпты и ошибки
+  аргументов, символы/rename через фикстуру (версия документа после
+  записи), слияние разных написаний URI, атомарность при файле вне
+  проекта, откат при сбое записи, диспетчер и позиции, политики,
+  отрисовка, скрытие от субагентов; 297 lib + 2 bin, fmt/clippy clean.
+  Ревью: раунд 1 BLOCK (H1 состояние документа LSP после rename, H2 откат
+  записи, M1 строковые аргументы промпта, M2 слияние до канонизации, M3
+  тест пагинации) → раунд 2 APPROVE/WATCH; evidence
+  `.omo/evidence/t3-mcp-prompts-lsp-symbols-rename-code-review.md` и
+  `…-round2.md`. Долг: размеры модулей (P3-18). Релиз — отдельным шагом
+  (`REL-0.8.0`).
 - `REL-0.8.0` — bump/tag/каталог отдельным шагом.
 
 Порядок: сначала P0 (R1→R2), затем сессии (S1→S2→S3, ответ на
