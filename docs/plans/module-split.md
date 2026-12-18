@@ -1,7 +1,7 @@
 # tking-agent: разбиение разросшихся модулей (P3-18)
 
-Date: 2026-12-18. Status: одобрен; P3-18a сделан (2026-12-18), дальше
-P3-18b.
+Date: 2026-12-18. Status: одобрен; P3-18a и P3-18b сделаны (2026-12-18),
+дальше P3-18c.
 Источник: долг P3-18 из `docs/plans/agent-0.8.md` (review M6 и L8 в
 `.omo/evidence/pinned-input-code-review-round3.md`, M2 в
 `.omo/evidence/t2-task-category-code-review.md` и L5 в
@@ -118,6 +118,9 @@ L9 — `clamp_transcript_to_region(&mut self, layout: &FrameLayout)` в
 `restore_panel`.
 
 ### P3-18b — `src/tools.rs` → `src/tools/`
+
+Статус: сделано (2026-12-18), ревью APPROVE
+(`.omo/evidence/p3-18b-code-review.md`), findings нет.
 
 Корень `src/tools.rs`: `ToolOutcome`, `ToolContext`, `execute`,
 `execute_inner`, `arg_str`/`arg_bool`/`arg_u64`, `mod`/`pub use` всех
