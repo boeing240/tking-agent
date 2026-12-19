@@ -28,18 +28,16 @@ Date: 2026-12-19. Status: **in progress** (A1 done, выпущен 0.10.0; A2 do
   `extensions/index.json` в tking указывает на 0.10.0 (tking `v0.13.0`).
 
 **A2 (2A-5, tking-agent 0.11.0) — done** (в рабочей копии; релиз — 2.8). Режим `--agent-mode`:
-- Новый `src/frontend.rs`: trait
-  `Frontend { fn read_input(&mut self) -> Option<Input>; fn write_out(&mut self, text: &str); fn size(&self) -> (usize, usize); }`
-  `StdFrontend` — текущий crossterm/stdout код; `BridgeFrontend` —
-  `write_out` копит буфер, раз в кадр `{"command":"agent.frame","params":{"ansi":...}}`;
-  `read_input` — из `agent.input { kind: "key"|"paste"|"resize"|"scroll" }`.
-- `Tui::write_out`/`terminal_size` получают фронтенд (сейчас —
-  `stdout()`/`crossterm::terminal::size`, `tui/panel.rs:133,214`).
-- Вход: env `TKING_AGENT_MODE=1` или `--agent-mode` — не вызывать
-  `enable_raw_mode`/`tui.enter` crossterm-часть; размеры из `resize`.
-- Выход: `/exit` или Esc-дважды/Ctrl+C -> `{"command":"agent.exit"}`;
-  при закрытии pipe (tking закрыл панель) — выйти.
-- `hello` уже даёт `pane`, `linked`, `permissions`, `theme`.
+- Новый `src/frontend.rs`: trait `Frontend { is_raw, enter, leave,
+  write, size, poll(wait), read_line, take_events, sync, is_closed }`;
+  `StdFrontend` — crossterm/stdout; `BridgeFrontend` — кадр в
+  `agent.frame {ansi}`, ввод из `agent.input`, размер из `context.pane`.
+- `Tui::write_out`/`terminal_size` идут через фронтенд.
+- Вход: `--agent-mode` или `TKING_AGENT_MODE=1` — без raw mode и
+  crossterm-enter.
+- Выход: `/exit`, `/quit`, Ctrl+C, Esc-дважды → `agent.exit` + `flush(1s)`;
+  закрытый pipe → выход из цикла и `cancel::set()`.
+- `hello` даёт `pane`, `linked`, `permissions`, `theme`.
 
 Сделано (2026-12-19):
 - `src/frontend.rs`: trait `Frontend { is_raw, enter, leave, write, size,
@@ -90,18 +88,47 @@ Date: 2026-12-19. Status: **in progress** (A1 done, выпущен 0.10.0; A2 do
   `agent.exe --agent-mode` на bridge панели: кадры в VT, `/exit`+Enter →
   `agent.exit`, шелл вернулся), 3/3 прохода.
 
-### Протокол команд tking <- agent (строки в pipe, без `id`)
+### Протокол agent-mode (tking ↔ agent, JSON-строки в named pipe)
 
-| command | params | смысл |
-|---|---|---|
-| `agent.frame` | `{ansi}` | ANSI-кадр в VT панели (агент рисует ровно как `draw_live`) |
-| `agent.input` | `{kind:"key", key:{key,mods,text,action}}` / `{kind:"paste",text}` / `{kind:"resize",cols,rows}` | ввод пользователя (`scroll` не шлётся: скролл VT-нативный в tking, 2.4) |
-| `agent.exit` | `{code?}` | выйти из режима, вернуть шелл |
+Транспорт: `\\.\pipe\tking-ext-<pid>-<n>`, по одной JSON-строке в
+каждом направлении (UTF-8, `\n`). Агента запускает tking: аргумент
+`--agent-mode` (или `TKING_AGENT_MODE=1`), env `TKING_BRIDGE` (имя pipe),
+`TKING_BRIDGE_TOKEN` (токен), `TKING_PANE`; stdout/stderr — null, без PTY.
 
-Схема ввода: `KeyInput` из `app/src/input.rs::key_input` сериализуется в
-JSON (`key` — ghostty keycode, `mods` — битовая маска, `text`, `action`):
-в tking-agent это восстанавливается в `KeyInput` (`tui::key_input` принимает
-`KeyEvent`; нужен конструктор `KeyInput::from_wire`).
+Запросы агента → tking: `{"id":N,"method":"...","params":{...}}` →
+`{"id":N,"result":...}` или `{"id":N,"error":"..."}`. Первый запрос —
+`hello {token, api: 2}` (api ровно 2); ответ — `pane`, `linked`,
+`permissions`, `theme`. Дальше агент пользуется обычными методами bridge:
+`context.pane {pane?}` → `{cols, rows, cwd, ...}`, `workspace.zoom {on}`,
+`workspace.open {fullscreen}`, `workspace.list/focus/close`,
+`dialog.choose/confirm/input`, `notify`, `events.subscribe`,
+`pane.type/run/keys`.
+
+Команды (push, без `id`):
+
+| command | направление | params | смысл |
+|---|---|---|---|
+| `agent.input` | tking → агент | `{kind:"key", key:{key,mods,text,action,unshifted}}` / `{kind:"paste",text}` / `{kind:"resize",cols,rows}` | ввод пользователя в панели (`scroll` не шлётся: скролл VT-нативный в tking) |
+| `agent.frame` | агент → tking | `{ansi}` | ANSI-кадр в VT панели (агент рисует ровно как `draw_live`) |
+| `agent.exit` | агент → tking | `{code?}` | выйти из режима, вернуть шелл |
+
+Схема `agent.input`:
+- `key.key` — числовой `GhosttyKey` (порядок W3C `KeyboardEvent.code`,
+  0..=175); `key.mods` — биты Ghostty: shift 1, ctrl 2, alt 4, super 8;
+  `key.text` — текст раскладки (может быть пустым); `key.action` — 0 release,
+  1 press, 2 repeat; `key.unshifted` — символ без Shift (для Ctrl+буква и
+  не-ASCII раскладок; может быть null).
+- В tking-agent `frontend::decode_key`/`WireKey` дают `KeyEvent` crossterm
+  (`wire_code`: буквы 20..=45 и цифры 6..=15 — по `text`/`unshifted`,
+  иначе по физической клавише; 120 Esc, 58/97 Enter, 53 Backspace,
+  64 Tab, 63 Space, 76/77/78/75 стрелки, 71/69 Home/End, 74/73 PageUp/
+  PageDown, 68 Delete, 72 Insert, 121..=144 F1..F24).
+- `paste` — вставленный текст; `resize` — новый размер сетки панели.
+
+Закрытие pipe: tking закрыл панель → агент выходит (`is_closed()` в
+`BridgeFrontend::poll` → выход из цикла `run_agent_mode`, `cancel::set()`);
+агент умер/закрыл pipe → tking снимает bridge и выходит из agent-mode
+(`leave_agent_mode`: шелл возвращается на экран).
 
 ## Порядок
 

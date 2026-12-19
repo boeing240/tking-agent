@@ -12,7 +12,7 @@ tking extension install agent --yes
 
 Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane. The agent reads the linked pane's cwd, viewport, selection and last command through the tking extension bridge.
 
-`ctrl+shift+a` in a plain shell pane instead toggles **agent mode** on that same pane: tking keeps the shell on the alternate screen and starts `agent.exe --agent-mode` with the pane's bridge (`TKING_BRIDGE`, `TKING_BRIDGE_TOKEN`, `TKING_PANE`). The agent draws its TUI as `agent.frame {ansi}` commands that tking feeds into the pane's VT, receives keys, paste and resizes as `agent.input {kind}` commands, and sends `agent.exit {code}` when it leaves (`/exit`, `/quit`, Ctrl+C, Esc twice or a closed pipe); pressing `ctrl+shift+a` again kills the agent and restores the shell.
+`ctrl+shift+a` in a plain shell pane instead toggles **agent mode** on that same pane: tking keeps the shell on the alternate screen and starts `agent.exe --agent-mode` with the pane's bridge (`TKING_BRIDGE`, `TKING_BRIDGE_TOKEN`, `TKING_PANE`). The agent draws its TUI as `agent.frame {ansi}` commands that tking feeds into the pane's VT, receives keys, paste and resizes as `agent.input {kind}` commands, and sends `agent.exit {code}` when it leaves (`/exit`, `/quit`, Ctrl+C, Esc twice or a closed pipe); pressing `ctrl+shift+a` again kills the agent and restores the shell. The wire protocol and the `agent.input` key schema are in `docs/plans/agent-mode.md`.
 
 ## Keys and CLI
 
