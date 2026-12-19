@@ -1,12 +1,8 @@
-use std::io::{Write, stdout};
+use std::collections::VecDeque;
 use std::time::Instant;
 
-use crossterm::cursor::Hide;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
 use crate::config;
+use crate::frontend::{Frontend, StdFrontend};
 use crate::render::{MarkdownLite, spinner_frame};
 
 use super::Tui;
@@ -47,7 +43,12 @@ pub(super) struct DrawnPanel {
 
 impl Tui {
     pub fn new() -> Tui {
+        Tui::with_frontend(Box::new(StdFrontend))
+    }
+
+    pub fn with_frontend(frontend: Box<dyn Frontend>) -> Tui {
         Tui {
+            frontend,
             theme: Theme::from_env(),
             prompt: "> ".to_owned(),
             status: String::new(),
@@ -84,25 +85,26 @@ impl Tui {
             transcript_styled: Vec::new(),
             paste_blocks: Vec::new(),
             next_paste_id: 1,
+            input_queue: VecDeque::new(),
         }
     }
 
     pub fn enter(&mut self) -> Result<(), String> {
-        enable_raw_mode().map_err(|err| err.to_string())?;
-        let mut out = stdout();
-        let _ = execute!(out, EnableBracketedPaste, Hide);
-        self.raw = true;
+        self.frontend.enter()?;
+        if self.frontend.is_raw() {
+            self.frontend.write("\x1b[?2004h\x1b[?25l");
+        }
+        self.raw = self.frontend.is_raw();
         self.history = load_history(&self.history_path);
         let (width, height) = self.terminal_size();
         self.transcript_pos = (0, 0);
         self.transcript_rows = 0;
         self.pending_wrap = false;
         let sequence = self.install_region(width, height);
-        let _ = out.write_all(b"\x1b[2J\x1b[H");
+        self.frontend.write("\x1b[2J\x1b[H");
         if !sequence.is_empty() {
-            let _ = out.write_all(sequence.as_bytes());
+            self.frontend.write(&sequence);
         }
-        let _ = out.flush();
         Ok(())
     }
 
@@ -112,10 +114,11 @@ impl Tui {
 
     pub fn leave(&mut self) {
         let sequence = self.leave_sequence();
-        let mut out = stdout();
-        let _ = out.write_all(sequence.as_bytes());
-        let _ = execute!(out, DisableBracketedPaste);
-        let _ = disable_raw_mode();
+        self.frontend.write(&sequence);
+        if self.frontend.is_raw() {
+            self.frontend.write("\x1b[?2004l");
+        }
+        self.frontend.leave();
         self.raw = false;
         self.region_top = 0;
     }
@@ -130,10 +133,8 @@ impl Tui {
         format!("{clear}\x1b[r\x1b[{row};{column}H\x1b[?25h\r\n")
     }
 
-    pub(super) fn write_out(&self, text: &str) {
-        let mut out = stdout();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
+    pub(super) fn write_out(&mut self, text: &str) {
+        self.frontend.write(text);
     }
 
     pub fn clear_live(&mut self) {
@@ -211,8 +212,8 @@ impl Tui {
         if let Some(size) = self.size {
             return (size.0.max(1), size.1.max(1));
         }
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        ((cols as usize).max(1), (rows as usize).max(1))
+        let (cols, rows) = self.frontend.size();
+        (cols.max(1), rows.max(1))
     }
 
     /// Installs the transcript scroll region for `width` x `height` and

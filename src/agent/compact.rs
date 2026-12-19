@@ -3,9 +3,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEventKind};
 
 use crate::cancel;
+use crate::frontend::Input;
 use crate::provider::{self, Message, Provider, Request, StreamEvent};
 use crate::tui::Tui;
 
@@ -231,18 +232,17 @@ impl Agent {
             if cancel::take_resized() {
                 tui.resize();
             }
-            if event::poll(Duration::from_millis(20)).unwrap_or(false) {
-                match event::read() {
-                    Ok(Event::Key(key))
-                        if key.kind != KeyEventKind::Release && key.code == KeyCode::Esc =>
-                    {
-                        cancel_flag.store(true, Ordering::SeqCst);
-                        cancelled = true;
-                        break;
-                    }
-                    Ok(Event::Resize(_, _)) => tui.resize(),
-                    _ => {}
+            match tui.poll_input(Duration::from_millis(20)) {
+                Some(Input::Key(key))
+                    if key.kind != KeyEventKind::Release && key.code == KeyCode::Esc =>
+                {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    cancelled = true;
+                    break;
                 }
+                Some(Input::Resize(_, _)) => tui.resize(),
+                Some(_) => {}
+                None => {}
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => text.push_str(&chunk),

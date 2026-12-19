@@ -1,8 +1,6 @@
-use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::Tui;
 use super::input::{COMPLETION_VISIBLE, PICKER_VISIBLE};
@@ -12,6 +10,7 @@ use super::keys::{
 };
 use super::text::{char_width, truncate_cells};
 use super::theme::{paint, paint_highlighted};
+use crate::frontend::Input;
 
 impl Tui {
     pub(super) fn show_modal(&mut self, lines: Vec<String>, cursor: Option<usize>) {
@@ -26,60 +25,88 @@ impl Tui {
         self.draw_live();
     }
 
+    /// `[y/N]` prompt: a modal from the bridge, a plain stdin line in a
+    /// terminal.
     pub fn confirm(&mut self, prompt: &str) -> bool {
-        if !self.raw {
-            let mut out = stdout();
-            let _ = write!(out, "{prompt} [y/N] ");
-            let _ = out.flush();
-            let mut line = String::new();
-            let _ = stdin().read_line(&mut line);
-            return matches!(line.trim().chars().next(), Some('y' | 'Y'));
-        }
-        let width = self.terminal_width().max(1);
-        let text = format!("{prompt} [y/N] ");
-        let (clipped, cells) = truncate_cells(&text, width);
-        self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
-        let _ = disable_raw_mode();
-        let mut out = stdout();
-        let _ = out.flush();
-        let mut line = String::new();
-        let _ = stdin().read_line(&mut line);
-        let _ = enable_raw_mode();
-        self.close_modal();
-        matches!(line.trim().chars().next(), Some('y' | 'Y'))
+        let Some(answer) = self.prompt_line(&format!("{prompt} [y/N] ")) else {
+            return false;
+        };
+        matches!(answer.trim().chars().next(), Some('y' | 'Y'))
     }
 
     pub fn ask_text(&mut self, prompt: &str) -> Option<String> {
-        if !self.raw {
-            let mut out = stdout();
-            let _ = write!(out, "{prompt}: ");
-            let _ = out.flush();
-            let mut line = String::new();
-            let _ = stdin().read_line(&mut line);
-            let answer = line.trim().to_owned();
-            return if answer.is_empty() {
-                None
-            } else {
-                Some(answer)
-            };
-        }
-        let width = self.terminal_width().max(1);
-        let text = format!("{prompt}: ");
-        let (clipped, cells) = truncate_cells(&text, width);
-        self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
-        let _ = disable_raw_mode();
-        let mut out = stdout();
-        let _ = out.flush();
-        let mut line = String::new();
-        let _ = stdin().read_line(&mut line);
-        let _ = enable_raw_mode();
-        self.close_modal();
-        let answer = line.trim().to_owned();
+        let answer = self.prompt_line(&format!("{prompt}: "))?;
+        let answer = answer.trim().to_owned();
         if answer.is_empty() {
             None
         } else {
             Some(answer)
         }
+    }
+
+    /// Shows `text` as a one-line modal with the cursor after it and reads
+    /// a line: from the frontend (stdin) or, when it has no line input (the
+    /// bridge), from the pending inputs up to Enter.
+    fn prompt_line(&mut self, text: &str) -> Option<String> {
+        if !self.raw {
+            self.write_out(text);
+            return self.frontend.read_line();
+        }
+        self.modal_line_input(text)
+    }
+
+    fn modal_line_input(&mut self, prompt: &str) -> Option<String> {
+        use crossterm::event::KeyEventKind;
+        let mut line = String::new();
+        let mut esc = false;
+        let width = self.terminal_width().max(1);
+        let (clipped, cells) = truncate_cells(prompt, width);
+        self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
+        let result = loop {
+            match self.poll_input(Duration::from_millis(50)) {
+                Some(Input::Resize(_, _)) => self.resize(),
+                Some(Input::Paste(text)) => {
+                    line.push_str(&text.replace(['\r', '\n'], " "));
+                }
+                Some(Input::Key(key)) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if esc && key.code == KeyCode::Esc {
+                        break None;
+                    }
+                    esc = false;
+                    match key.code {
+                        KeyCode::Enter => break Some(line),
+                        KeyCode::Esc => esc = true,
+                        KeyCode::Backspace => {
+                            line.pop();
+                        }
+                        KeyCode::Char(_) if crate::input::ctrl_letter(&key) == Some('c') => {
+                            break None;
+                        }
+                        KeyCode::Char(ch)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            line.push(ch);
+                        }
+                        KeyCode::Tab => line.push('\t'),
+                        _ => {}
+                    }
+                    let width = self.terminal_width().max(1);
+                    let (clipped, cells) = truncate_cells(&format!("{prompt}{line}"), width);
+                    self.show_modal(vec![paint(&clipped, self.theme.accent)], Some(cells));
+                }
+                None => {
+                    if self.frontend.is_closed() {
+                        break None;
+                    }
+                }
+            }
+        };
+        self.close_modal();
+        result
     }
 
     pub(super) fn chooser_lines(
@@ -147,20 +174,30 @@ impl Tui {
         let opened = Instant::now();
         let result = loop {
             let mut keys = Vec::new();
+            let mut pasted = false;
             let mut wait = Duration::from_millis(50);
-            while event::poll(wait).unwrap_or(false) {
-                match event::read() {
-                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+            while let Some(input) = self.poll_input(wait) {
+                match input {
+                    Input::Key(key) => {
                         keys.push(key);
                         wait = Duration::from_millis(25);
                     }
-                    Ok(Event::Resize(_, _)) => {
+                    Input::Resize(_, _) => {
                         self.resize();
                     }
-                    _ => {}
+                    Input::Paste(_) => {
+                        // A pasted burst must not pick an option: ignore it.
+                        pasted = true;
+                    }
                 }
             }
+            if pasted {
+                continue;
+            }
             let Some(key) = keys.first().copied() else {
+                if self.frontend.is_closed() {
+                    break None;
+                }
                 continue;
             };
             if chooser_key_ignored(&key, opened.elapsed(), keys.len()) {
@@ -278,12 +315,14 @@ impl Tui {
         self.show_modal(self.picker_lines(&state, width), None);
         let result = loop {
             let key = loop {
-                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-                    match event::read() {
-                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
-                        Ok(Event::Resize(_, _)) => self.resize(),
-                        _ => {}
+                if let Some(input) = self.poll_input(Duration::from_millis(50)) {
+                    match input {
+                        Input::Key(key) => break key,
+                        Input::Resize(_, _) => self.resize(),
+                        Input::Paste(_) => {}
                     }
+                } else if self.frontend.is_closed() {
+                    break KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
                 }
             };
             match state.apply(picker_action(&key)) {

@@ -53,6 +53,17 @@ pub struct Options {
     pub fullscreen: bool,
 }
 
+/// True when the agent was started by tking in agent-mode: `--agent-mode`
+/// or `TKING_AGENT_MODE=1`. The pane owns the screen and sends input.
+pub fn agent_mode_from_env() -> bool {
+    std::env::var("TKING_AGENT_MODE").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn root_with_cwd(root: PathBuf, value: &Value) -> PathBuf {
     if let Some(cwd) = value["cwd"].as_str()
         && Path::new(cwd).is_dir()
@@ -268,7 +279,7 @@ impl Agent {
     }
 
     pub fn process_bridge_events(&mut self, tui: &mut Tui) -> bool {
-        let events: Vec<Value> = {
+        let mut events: Vec<Value> = {
             let Some(bridge) = self.bridge.as_ref() else {
                 return false;
             };
@@ -278,6 +289,7 @@ impl Agent {
             }
             list
         };
+        events.extend(tui.frontend.take_events());
         let mut changed = false;
         for event in events {
             match event["event"].as_str().unwrap_or_default() {

@@ -1,10 +1,6 @@
-use std::io::{Write, stdout};
 use std::time::Duration;
 
-use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::Tui;
 use super::keys::{PagerOutcome, apply_pager_key};
@@ -12,6 +8,7 @@ use super::text::{
     CellLayout, LayoutOp, sanitize_line, sanitize_styled, truncate_cells, wrap_styled,
 };
 use super::theme::{Rgb, paint, paint_highlighted};
+use crate::frontend::Input;
 
 /// Scroll and search state over the printed transcript, wrapped to the
 /// terminal width.
@@ -367,11 +364,9 @@ impl Tui {
         lines
     }
 
-    fn draw_transcript(&self, view: &TranscriptView, width: usize, height: usize) {
+    fn draw_transcript(&mut self, view: &TranscriptView, width: usize, height: usize) {
         let lines = self.transcript_lines(view, width, height);
-        let mut buffer = Vec::new();
-        let _ = execute!(buffer, MoveTo(0, 0));
-        let mut out = String::from_utf8_lossy(&buffer).into_owned();
+        let mut out = String::from("\x1b[H");
         for (index, line) in lines.iter().enumerate() {
             out.push_str("\r\x1b[K");
             out.push_str(line);
@@ -396,21 +391,23 @@ impl Tui {
             view.scroll_up(view.viewport);
         }
         view.searching = start_search;
-        let mut screen = stdout();
-        let _ = execute!(screen, EnterAlternateScreen, Hide);
+        self.write_out("\x1b[?1049h\x1b[?25l");
         self.draw_transcript(&view, width, height);
         loop {
             let key = loop {
-                if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-                    match event::read() {
-                        Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => break key,
-                        Ok(Event::Resize(cols, rows)) => {
-                            width = (cols as usize).max(1);
-                            height = (rows as usize).max(1);
-                            view.rebuild(&self.transcript, width, height.saturating_sub(2).max(1));
-                            self.draw_transcript(&view, width, height);
+                match self.poll_input(Duration::from_millis(50)) {
+                    Some(Input::Key(key)) => break key,
+                    Some(Input::Resize(cols, rows)) => {
+                        width = cols.max(1);
+                        height = rows.max(1);
+                        view.rebuild(&self.transcript, width, height.saturating_sub(2).max(1));
+                        self.draw_transcript(&view, width, height);
+                    }
+                    Some(Input::Paste(_)) => {}
+                    None => {
+                        if self.frontend.is_closed() {
+                            break KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
                         }
-                        _ => {}
                     }
                 }
             };
@@ -419,9 +416,7 @@ impl Tui {
             }
             self.draw_transcript(&view, width, height);
         }
-        let mut screen = stdout();
-        let _ = execute!(screen, Show, LeaveAlternateScreen);
-        let _ = screen.flush();
+        self.write_out("\x1b[?25h\x1b[?1049l");
         self.restore_panel();
     }
 

@@ -74,6 +74,7 @@ pub fn paste_continuation_char(key: &KeyEvent) -> Option<char> {
 /// `Enter + CONTROL` is a pasted newline, never a submit. Every other key
 /// (arrows, Backspace, Esc, Ctrl/Alt combinations, a plain Enter) stays an
 /// individual key in the original order.
+#[cfg(test)]
 pub fn key_input(first: KeyEvent, mut next: impl FnMut() -> Option<KeyEvent>) -> Vec<KeyInput> {
     let mut batch = vec![first];
     while batch.len() < 1_000_000 {
@@ -82,41 +83,46 @@ pub fn key_input(first: KeyEvent, mut next: impl FnMut() -> Option<KeyEvent>) ->
             None => break,
         }
     }
+    batch_inputs(batch)
+}
+
+pub fn batch_inputs(keys: Vec<KeyEvent>) -> Vec<KeyInput> {
     let mut inputs = Vec::new();
     let mut run: Vec<KeyEvent> = Vec::new();
-    let flush = |run: &mut Vec<KeyEvent>, inputs: &mut Vec<KeyInput>| {
-        if run.is_empty() {
-            return;
-        }
-        if run.len() == 1 {
-            let key = run.pop().unwrap();
-            let pasted_newline =
-                key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL);
-            if pasted_newline {
-                inputs.push(KeyInput::Paste("\n".to_owned()));
-            } else {
-                inputs.push(KeyInput::Key(key));
-            }
-            return;
-        }
-        let mut text = String::new();
-        for key in run.drain(..) {
-            if let Some(ch) = is_paste_key(&key) {
-                text.push(ch);
-            }
-        }
-        inputs.push(KeyInput::Paste(text));
-    };
-    for key in batch {
+    for key in keys {
         if is_paste_key(&key).is_some() {
             run.push(key);
         } else {
-            flush(&mut run, &mut inputs);
+            flush_run(&mut run, &mut inputs);
             inputs.push(KeyInput::Key(key));
         }
     }
-    flush(&mut run, &mut inputs);
+    flush_run(&mut run, &mut inputs);
     inputs
+}
+
+fn flush_run(run: &mut Vec<KeyEvent>, inputs: &mut Vec<KeyInput>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() == 1 {
+        let key = run.pop().unwrap();
+        let pasted_newline =
+            key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL);
+        if pasted_newline {
+            inputs.push(KeyInput::Paste("\n".to_owned()));
+        } else {
+            inputs.push(KeyInput::Key(key));
+        }
+        return;
+    }
+    let mut text = String::new();
+    for key in run.drain(..) {
+        if let Some(ch) = is_paste_key(&key) {
+            text.push(ch);
+        }
+    }
+    inputs.push(KeyInput::Paste(text));
 }
 
 /// Merges the keys that continue a paste (each `next(idle)` waits up to `idle`

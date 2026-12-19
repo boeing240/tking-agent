@@ -12,6 +12,8 @@ tking extension install agent --yes
 
 Then press `ctrl+shift+a` inside tking to open the agent in a linked split pane. The agent reads the linked pane's cwd, viewport, selection and last command through the tking extension bridge.
 
+`ctrl+shift+a` in a plain shell pane instead toggles **agent mode** on that same pane: tking keeps the shell on the alternate screen and starts `agent.exe --agent-mode` with the pane's bridge (`TKING_BRIDGE`, `TKING_BRIDGE_TOKEN`, `TKING_PANE`). The agent draws its TUI as `agent.frame {ansi}` commands that tking feeds into the pane's VT, receives keys, paste and resizes as `agent.input {kind}` commands, and sends `agent.exit {code}` when it leaves (`/exit`, `/quit`, Ctrl+C, Esc twice or a closed pipe); pressing `ctrl+shift+a` again kills the agent and restores the shell.
+
 ## Keys and CLI
 
 | Key | Action |
@@ -36,6 +38,7 @@ agent --new               # start a new session (default; conflicts with --conti
 agent --list              # print this project's sessions and exit
 agent --plan              # start in plan mode (read-only tools until accepted)
 agent --fullscreen        # ask tking to zoom the agent pane (TKING_FULLSCREEN=1 also works)
+agent --agent-mode        # run inside a tking pane: frames/input over the bridge (TKING_AGENT_MODE=1 also works)
 agent --config <path>     # alternate config file
 agent --set-key openai    # read an API key from stdin into Windows Credential Manager
 agent --delete-key openai # remove a stored key

@@ -108,6 +108,7 @@ pub enum SlashCommand {
     Todos,
     Usage,
     Help,
+    Exit,
     Unknown(String),
 }
 
@@ -240,6 +241,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "this help",
         group: "Info",
     },
+    CommandInfo {
+        name: "exit",
+        args: "",
+        description: "leave the agent",
+        group: "Info",
+    },
 ];
 
 pub fn parse(line: &str) -> Option<SlashCommand> {
@@ -275,6 +282,7 @@ pub fn parse(line: &str) -> Option<SlashCommand> {
         "todos" => SlashCommand::Todos,
         "usage" => SlashCommand::Usage,
         "help" => SlashCommand::Help,
+        "exit" | "quit" => SlashCommand::Exit,
         other => SlashCommand::Unknown(other.to_owned()),
     })
 }
@@ -383,6 +391,8 @@ mod tests {
             parse("/what"),
             Some(SlashCommand::Unknown("what".to_owned()))
         );
+        assert_eq!(parse("/exit"), Some(SlashCommand::Exit));
+        assert_eq!(parse("/quit"), Some(SlashCommand::Exit));
     }
 
     #[test]

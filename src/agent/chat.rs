@@ -440,6 +440,9 @@ impl Agent {
             SlashCommand::Todos => tui.print_line(&tools::render_todos(&self.todos)),
             SlashCommand::Usage => tui.print_line(&self.usage.summary()),
             SlashCommand::Help => tui.print_line(&slash::help_with(&tui.custom_commands)),
+            SlashCommand::Exit => {
+                self.quit_requested = true;
+            }
             SlashCommand::Unknown(name) => {
                 let wanted = name.to_lowercase();
                 let custom = tui

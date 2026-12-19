@@ -4,10 +4,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEventKind};
 use serde_json::Value;
 
 use crate::config::Policy;
+use crate::frontend::Input;
 use crate::input::ctrl_letter;
 use crate::provider::{Message, Request, StreamEvent, ToolCall, ToolSpec};
 use crate::tools::{self, ToolContext, ToolOutcome};
@@ -36,6 +37,9 @@ impl Agent {
     pub fn run_turn(&mut self, prompt: &str, tui: &mut Tui) -> Result<(), String> {
         let started = Instant::now();
         let result = self.run_turn_inner(prompt, tui);
+        // The Esc/Ctrl+C latch belongs to the turn that just returned: a
+        // modal or a bridge request after it must not read it as cancelled.
+        cancel::reset();
         tui.clear_phase();
         let body = turn_notification(&result);
         self.notify_turn_finished(started.elapsed(), &body);
@@ -246,24 +250,22 @@ impl Agent {
                 tui.resize();
             }
             self.drain_background_events(tui)?;
-            if event::poll(Duration::from_millis(20)).unwrap_or(false) {
-                match event::read() {
-                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                        if key.code == KeyCode::Esc {
-                            cancel_flag.store(true, Ordering::SeqCst);
-                            cancelled = true;
-                            break;
-                        }
-                        if ctrl_letter(&key) == Some('c') {
-                            cancel_flag.store(true, Ordering::SeqCst);
-                            cancelled = true;
-                            self.quit_requested = true;
-                            break;
-                        }
+            match tui.poll_input(Duration::from_millis(20)) {
+                Some(Input::Resize(_, _)) => tui.resize(),
+                Some(Input::Key(key)) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Esc {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        cancelled = true;
+                        break;
                     }
-                    Ok(Event::Resize(_, _)) => tui.resize(),
-                    _ => {}
+                    if ctrl_letter(&key) == Some('c') {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        cancelled = true;
+                        self.quit_requested = true;
+                        break;
+                    }
                 }
+                _ => {}
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(StreamEvent::Text(chunk))) => {
@@ -510,7 +512,10 @@ impl Agent {
                 }
                 tui.tick();
                 let _ = self.drain_background_events(tui);
-                if cancel::poll() {
+                if let Some(input) = tui.poll_input(Duration::from_millis(0)) {
+                    cancel::note_input(input);
+                }
+                if cancel::requested() {
                     abandoned.store(true, Ordering::SeqCst);
                     break;
                 }

@@ -10,22 +10,28 @@ mod transcript;
 mod tests;
 
 pub use input::{CompletionItem, CompletionState};
+#[cfg(test)]
+pub use keys::key_input;
 pub use keys::{
-    ChooseAction, InputAction, KeyInput, PickerAction, PickerItem, choose_action, collect_paste,
-    filter_picker, key_input, paste_continuation_char, picker_action,
+    ChooseAction, InputAction, KeyInput, PickerAction, PickerItem, batch_inputs, choose_action,
+    collect_paste, filter_picker, paste_continuation_char, picker_action,
 };
 pub use panel::Phase;
 pub use text::char_width;
 pub use theme::{Theme, paint, parse_hex};
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use crate::frontend::{Frontend, Input};
 use crate::render::MarkdownLite;
 use crate::slash;
 use input::PasteBlock;
 use panel::DrawnPanel;
 
 pub struct Tui {
+    pub frontend: Box<dyn Frontend>,
     pub theme: Theme,
     pub prompt: String,
     pub status: String,
@@ -62,10 +68,27 @@ pub struct Tui {
     transcript_styled: Vec<String>,
     paste_blocks: Vec<PasteBlock>,
     next_paste_id: usize,
+    input_queue: VecDeque<Input>,
 }
 
 impl Default for Tui {
     fn default() -> Tui {
         Tui::new()
+    }
+}
+
+impl Tui {
+    /// Pops the next pending input: a key or paste the frontend queued
+    /// (drag + drop, a bridge burst), or one from the frontend itself.
+    pub fn poll_input(&mut self, wait: Duration) -> Option<Input> {
+        self.frontend.sync();
+        if let Some(input) = self.input_queue.pop_front() {
+            return Some(input);
+        }
+        self.frontend.poll(wait)
+    }
+
+    pub fn push_input(&mut self, input: Input) {
+        self.input_queue.push_back(input);
     }
 }

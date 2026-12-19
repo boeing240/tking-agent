@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent::config;
+use agent::frontend::{BridgeFrontend, Input, StdFrontend};
 use agent::tui::{InputAction, KeyInput, Tui};
 use agent::{Agent, Options, slash};
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyEvent, KeyEventKind};
 
 const HELP: &str = "\
 Usage: agent [options]
@@ -18,6 +20,7 @@ Options:
       --list              list this project's sessions and exit
       --plan              start in plan mode (read-only tools until accepted)
       --fullscreen        ask tking to zoom the agent pane at startup
+      --agent-mode        run inside a tking pane (frames/input over the bridge)
       --config <path>     use a config file instead of %APPDATA%\\tking-agent\\config.json
       --set-key <name>    read an API key from stdin and store it in Windows Credential Manager
       --delete-key <name> remove a stored API key
@@ -34,6 +37,7 @@ struct ParsedArgs {
     new_session: bool,
     plan_mode: bool,
     fullscreen: bool,
+    agent_mode: bool,
     list_sessions: bool,
     once: Option<String>,
     set_key: Option<String>,
@@ -65,6 +69,7 @@ fn parse_args<I: Iterator<Item = String>>(
         new_session: false,
         plan_mode: false,
         fullscreen: fullscreen_from_env(),
+        agent_mode: agent::agent_mode_from_env(),
         list_sessions: false,
         once: None,
         set_key: None,
@@ -90,6 +95,7 @@ fn parse_args<I: Iterator<Item = String>>(
             "--list" => parsed.list_sessions = true,
             "--plan" => parsed.plan_mode = true,
             "--fullscreen" => parsed.fullscreen = true,
+            "--agent-mode" => parsed.agent_mode = true,
             "--config" => {
                 let path = args
                     .next()
@@ -210,9 +216,90 @@ fn run() -> Result<(), String> {
         agent.shutdown();
         return Ok(());
     }
-    let mut tui = Tui::new();
+    if parsed.agent_mode {
+        return run_agent_mode(agent);
+    }
+    run_terminal(agent)
+}
+
+/// `--agent-mode`: tking's pane owns the screen. Frames go out as
+/// `agent.frame`, keys/paste/resize come in as `agent.input`; no raw mode,
+/// no crossterm input, stdout is unused.
+fn run_agent_mode(mut agent: Agent) -> Result<(), String> {
+    let (link, inbox) = {
+        let Some(bridge) = agent.bridge.as_ref() else {
+            return Err("--agent-mode needs a tking bridge (TKING_BRIDGE)".to_owned());
+        };
+        (bridge.link(), bridge.inbox())
+    };
+    // Installed before the first bridge request: `request` polls the cancel
+    // latch, which would otherwise fall back to crossterm on a terminal-less
+    // process.
+    agent::cancel::set_source(agent::frontend::cancel_source(
+        Arc::clone(&inbox),
+        link.clone(),
+    ));
+    let frontend = BridgeFrontend::new(link, inbox)?;
+    agent::debug_log("agent-mode bridge frontend");
+    let mut tui = Tui::with_frontend(Box::new(frontend));
     let accent = tui.theme.accent;
-    let error_color = tui.theme.error;
+    tui.enter()?;
+    tui.print_styled(&agent::welcome(&agent), accent);
+    report_fullscreen(&mut agent, &mut tui);
+    agent.update_status(&mut tui);
+    agent.refresh_sessions(&mut tui);
+    tui.draw_live();
+    let mut exit = false;
+    while !exit {
+        // tking closed the pane (or the bridge died): nothing left to draw
+        // or read, leave.
+        if tui.frontend.is_closed() {
+            break;
+        }
+        tui.tick();
+        let changed = agent.process_bridge_events(&mut tui);
+        let background = agent.drain_background_events(&mut tui).unwrap_or(false);
+        if changed || background {
+            agent.update_status(&mut tui);
+            tui.draw_live();
+        }
+        let Some(input) = tui.poll_input(Duration::from_millis(50)) else {
+            continue;
+        };
+        let mut submit: Option<String> = None;
+        match input {
+            Input::Paste(text) => {
+                tui.paste(&text);
+                agent.update_status(&mut tui);
+                tui.draw_live();
+            }
+            Input::Resize(_, _) => tui.resize(),
+            Input::Key(key) if key.kind != KeyEventKind::Release => {
+                match apply_key(key, &mut tui, &mut agent) {
+                    InputAction::Submit(text) => submit = Some(text),
+                    InputAction::Exit => exit = true,
+                    _ => {}
+                }
+            }
+            Input::Key(_) => {}
+        }
+        if let Some(text) = submit {
+            run_submit(&mut agent, &mut tui, &text);
+        }
+        if agent.quit_requested {
+            exit = true;
+        }
+        agent.update_status(&mut tui);
+        tui.draw_live();
+    }
+    tui.leave();
+    agent.shutdown();
+    Ok(())
+}
+
+fn run_terminal(mut agent: Agent) -> Result<(), String> {
+    let mut tui = Tui::with_frontend(Box::new(StdFrontend));
+    let accent = tui.theme.accent;
     tui.enter()?;
     agent::debug_log("tui entered");
     tui.print_styled(&agent::welcome(&agent), accent);
@@ -221,7 +308,7 @@ fn run() -> Result<(), String> {
     agent.update_status(&mut tui);
     agent.refresh_sessions(&mut tui);
     tui.draw_live();
-    let mut pending: VecDeque<Event> = VecDeque::new();
+    let mut pending: VecDeque<Input> = VecDeque::new();
     let mut exit = false;
     while !exit {
         tui.tick();
@@ -231,38 +318,28 @@ fn run() -> Result<(), String> {
             agent.update_status(&mut tui);
             tui.draw_live();
         }
-        let event = if let Some(event) = pending.pop_front() {
-            Some(event)
-        } else if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-            event::read().ok()
+        let input = if let Some(input) = pending.pop_front() {
+            Some(input)
         } else {
-            None
+            tui.poll_input(Duration::from_millis(50))
         };
-        let Some(event) = event else { continue };
+        let Some(input) = input else { continue };
         let mut submit: Option<String> = None;
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let mut deferred: Vec<Event> = Vec::new();
-                let inputs = {
-                    let mut next = || loop {
-                        if !event::poll(Duration::from_millis(25)).unwrap_or(false) {
-                            return None;
-                        }
-                        match event::read() {
-                            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                                return Some(key);
-                            }
-                            Ok(Event::Key(_)) => continue,
-                            Ok(other) => {
-                                deferred.push(other);
-                                continue;
-                            }
-                            Err(_) => return None,
-                        }
-                    };
-                    agent::tui::key_input(key, &mut next)
-                };
-                pending.extend(deferred);
+        match input {
+            Input::Paste(text) => {
+                tui.paste(&text);
+                agent.update_status(&mut tui);
+                tui.draw_live();
+            }
+            Input::Resize(_, _) => tui.resize(),
+            Input::Key(key) if key.kind != KeyEventKind::Release => {
+                let mut keys = vec![key];
+                while let Some(Input::Key(next)) = tui.poll_input(Duration::from_millis(25)) {
+                    if next.kind != KeyEventKind::Release {
+                        keys.push(next);
+                    }
+                }
+                let inputs = agent::tui::batch_inputs(keys);
                 let mut inputs = inputs.into_iter().peekable();
                 while let Some(input) = inputs.next() {
                     match input {
@@ -271,16 +348,35 @@ fn run() -> Result<(), String> {
                                 let (merged, deferred) = agent::tui::collect_paste(
                                     text,
                                     Duration::from_millis(120),
-                                    |wait| {
-                                        if event::poll(wait).unwrap_or(false) {
-                                            event::read().ok()
-                                        } else {
-                                            None
+                                    |wait| match tui.poll_input(wait) {
+                                        Some(Input::Key(key)) => {
+                                            Some(crossterm::event::Event::Key(key))
                                         }
+                                        Some(Input::Resize(cols, rows)) => {
+                                            Some(crossterm::event::Event::Resize(
+                                                cols as u16,
+                                                rows as u16,
+                                            ))
+                                        }
+                                        Some(Input::Paste(text)) => {
+                                            Some(crossterm::event::Event::Paste(text))
+                                        }
+                                        None => None,
                                     },
                                 );
                                 text = merged;
-                                pending.extend(deferred);
+                                pending.extend(deferred.into_iter().filter_map(
+                                    |event| match event {
+                                        crossterm::event::Event::Key(key) => Some(Input::Key(key)),
+                                        crossterm::event::Event::Resize(cols, rows) => {
+                                            Some(Input::Resize(cols as usize, rows as usize))
+                                        }
+                                        crossterm::event::Event::Paste(text) => {
+                                            Some(Input::Paste(text))
+                                        }
+                                        _ => None,
+                                    },
+                                ));
                             }
                             tui.paste(&text);
                             agent.update_status(&mut tui);
@@ -289,7 +385,10 @@ fn run() -> Result<(), String> {
                         KeyInput::Key(key) => match apply_key(key, &mut tui, &mut agent) {
                             InputAction::Submit(text) => {
                                 submit = Some(text);
-                                pending.extend(inputs.map(key_input_event));
+                                pending.extend(inputs.map(|input| match input {
+                                    KeyInput::Key(key) => Input::Key(key),
+                                    KeyInput::Paste(text) => Input::Paste(text),
+                                }));
                                 break;
                             }
                             InputAction::Exit => {
@@ -301,40 +400,37 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            Event::Paste(text) => {
-                tui.paste(&text);
-                agent.update_status(&mut tui);
-                tui.draw_live();
-            }
-            Event::Resize(_, _) => {
-                tui.resize();
-            }
-            _ => {}
+            Input::Key(_) => {}
         }
         if let Some(text) = submit {
-            if text.trim_start().starts_with('/') {
-                if !agent.handle_slash(&text, &mut tui) {
-                    tui.print_line(&slash::help());
-                }
-            } else {
-                let accent = tui.theme.accent;
-                tui.print_styled(&format!("> {text}"), accent);
-                tui.begin_turn();
-                if let Err(err) = agent.run_turn(&text, &mut tui) {
-                    tui.print_styled(&format!("error: {err}"), error_color);
-                }
-                tui.end_turn();
-                if agent.quit_requested {
-                    exit = true;
-                }
-            }
-            agent.update_status(&mut tui);
-            tui.draw_live();
+            run_submit(&mut agent, &mut tui, &text);
         }
+        if agent.quit_requested {
+            exit = true;
+        }
+        agent.update_status(&mut tui);
+        tui.draw_live();
     }
     tui.leave();
     agent.shutdown();
     Ok(())
+}
+
+fn run_submit(agent: &mut Agent, tui: &mut Tui, text: &str) {
+    if text.trim_start().starts_with('/') {
+        if !agent.handle_slash(text, tui) {
+            tui.print_line(&slash::help());
+        }
+        return;
+    }
+    let accent = tui.theme.accent;
+    let error_color = tui.theme.error;
+    tui.print_styled(&format!("> {text}"), accent);
+    tui.begin_turn();
+    if let Err(err) = agent.run_turn(text, tui) {
+        tui.print_styled(&format!("error: {err}"), error_color);
+    }
+    tui.end_turn();
 }
 
 /// `--fullscreen` / `TKING_FULLSCREEN=1`: the request was already sent at
@@ -355,13 +451,6 @@ fn report_fullscreen(agent: &mut Agent, tui: &mut Tui) {
 
 fn debug_note(message: &str) {
     agent::debug_log(message);
-}
-
-fn key_input_event(input: KeyInput) -> Event {
-    match input {
-        KeyInput::Key(key) => Event::Key(key),
-        KeyInput::Paste(text) => Event::Paste(text),
-    }
 }
 
 fn apply_key(key: KeyEvent, tui: &mut Tui, agent: &mut Agent) -> InputAction {
