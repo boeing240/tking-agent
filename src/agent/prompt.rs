@@ -10,7 +10,7 @@ impl Agent {
              Use the available tools to inspect and change the workspace. Prefer read, glob and grep before editing.\n\
              shell: visible=true runs the command in the linked tking pane where the user sees it; background=true starts a long job; default captures output.\n\
              shell_input/shell_signal: drive an interactive command in the persistent shell (empty text polls output) and interrupt it.\n\
-             task: delegate to a subagent with its own context; category=<name> applies a configured preset (provider/profile, max_steps, preloaded skills); background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
+             task: delegate to a subagent with its own context; category=<name> applies a configured preset (provider/profile, max_steps, preloaded skills); pass max_steps: 32 for code review subagents (review categories default to 32; a subagent that runs out of steps returns a partial report); background=true starts it in the background and returns a task id (poll with task_output, follow up with task_send, stop with task_cancel).\n\
              todo: keep a phase plan (phases: [{{name, items}}], each item {{text, status: pending|in_progress|done}}); use updates to change statuses without rewriting the list.\n\
              Keep replies concise and actionable.\n",
             self.root.display()

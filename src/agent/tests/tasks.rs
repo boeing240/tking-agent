@@ -297,6 +297,128 @@ fn task_category_resolves_provider_steps_and_skills() {
 }
 
 #[test]
+fn review_category_defaults_to_the_full_step_budget() {
+    let root = std::env::temp_dir().join(format!(
+        "tking-agent-review-category-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut agent = test_agent(&root, None);
+    let skills_dir = root.join("skills");
+    for name in ["review", "code-review", "code-reviewer", "reviewer"] {
+        agent
+            .config
+            .categories
+            .insert(name.to_owned(), crate::config::CategoryConfig::default());
+        let task = task_args(&json!({"prompt": "review the diff", "category": name})).unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.max_steps, crate::subagent::MAX_STEPS, "{name}");
+    }
+    for name in ["quick", "preview"] {
+        agent
+            .config
+            .categories
+            .insert(name.to_owned(), crate::config::CategoryConfig::default());
+        let task = task_args(&json!({"prompt": "do it", "category": name})).unwrap();
+        let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+        assert_eq!(plan.max_steps, crate::subagent::DEFAULT_STEPS, "{name}");
+    }
+    let task =
+        task_args(&json!({"prompt": "review", "category": "review", "max_steps": 4})).unwrap();
+    let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+    assert_eq!(plan.max_steps, 4);
+    agent.config.categories.insert(
+        "review".to_owned(),
+        crate::config::CategoryConfig {
+            max_steps: Some(6),
+            ..Default::default()
+        },
+    );
+    let task = task_args(&json!({"prompt": "review", "category": "review"})).unwrap();
+    let plan = agent.task_plan_in(&task, &skills_dir).unwrap();
+    assert_eq!(plan.max_steps, 6);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn task_review_without_max_steps_returns_a_partial_report() {
+    let root = std::env::temp_dir().join(format!(
+        "tking-agent-task-review-partial-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "data\n").unwrap();
+    let sse_response = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let mut responses = Vec::new();
+    for i in 0..crate::subagent::MAX_STEPS {
+        let delta = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("c{i}"),
+                        "function": {"name": "read", "arguments": r#"{"path":"a.txt"}"#}
+                    }]
+                }
+            }]
+        });
+        responses.push(sse_response(&format!("data: {delta}\n\ndata: [DONE]\n\n")));
+    }
+    let partial = json!({"choices": [{"delta": {"content": "findings: a.txt has data"}}]});
+    responses.push(sse_response(&format!(
+        "data: {partial}\n\ndata: [DONE]\n\n"
+    )));
+    let server = crate::provider::tests::serve_sequence(responses);
+    let mut agent = test_agent(&root, None);
+    agent.config.providers.push(crate::config::ProviderConfig {
+        name: "other".to_owned(),
+        kind: crate::config::ProviderKind::Openai,
+        base_url: format!("http://127.0.0.1:{}", server.port),
+        model: "other-model".to_owned(),
+        context_window: None,
+    });
+    agent.config.categories.insert(
+        "review".to_owned(),
+        crate::config::CategoryConfig {
+            description: "Reviews a diff".to_owned(),
+            provider: Some("other".to_owned()),
+            ..Default::default()
+        },
+    );
+    agent
+        .config
+        .permissions
+        .insert("task".to_owned(), Policy::Allow);
+    agent.permissions = PermissionEngine::new(agent.config.clone());
+    let mut tui = Tui::new();
+    let call = ToolCall {
+        id: "t1".to_owned(),
+        name: "task".to_owned(),
+        arguments: json!({"prompt": "review a.txt", "category": "review"}).to_string(),
+    };
+    let outcomes = agent.run_calls(&[call], &mut tui);
+    assert!(!outcomes[0].0.is_error, "{}", outcomes[0].0.content);
+    let content = &outcomes[0].0.content;
+    assert!(
+        content.starts_with("[subagent reached the 32-step limit; partial report]\n"),
+        "{content}"
+    );
+    assert!(content.contains("findings: a.txt has data"), "{content}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), crate::subagent::MAX_STEPS + 1);
+    let wrap_up = &requests[crate::subagent::MAX_STEPS];
+    assert!(!wrap_up.contains("\"tools\""), "{wrap_up}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn task_call_applies_category_provider_and_model() {
     let root = std::env::temp_dir().join(format!(
         "tking-agent-task-category-call-{}",

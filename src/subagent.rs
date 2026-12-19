@@ -124,6 +124,7 @@ fn run_loop(
 ) -> Result<String, String> {
     let max_steps = max_steps.clamp(1, MAX_STEPS);
     let mut last_text = String::new();
+    let mut last_tools: Vec<String> = Vec::new();
     for _ in 0..max_steps {
         if cancel.requested() {
             return Err("cancelled".to_owned());
@@ -163,13 +164,24 @@ fn run_loop(
         if calls.is_empty() {
             return Ok(text);
         }
-        last_text = text;
+        if !text.trim().is_empty() {
+            last_text = text;
+        }
         for call in calls {
             if cancel.requested() {
                 return Err("cancelled".to_owned());
             }
+            let (label, detail) = crate::render::tool_call_line(&call.name, &call.arguments);
+            let summary = if detail.is_empty() {
+                label.clone()
+            } else {
+                format!("{label} · {detail}")
+            };
+            last_tools.push(summary);
+            if last_tools.len() > 8 {
+                last_tools.remove(0);
+            }
             if let Some(progress) = progress {
-                let (label, detail) = crate::render::tool_call_line(&call.name, &call.arguments);
                 let line = if detail.is_empty() {
                     format!("● {label}\n")
                 } else {
@@ -193,11 +205,92 @@ fn run_loop(
             state.messages.push(Message::tool(call.id.clone(), content));
         }
     }
-    Ok(if last_text.is_empty() {
-        format!("subagent stopped after {max_steps} steps")
-    } else {
-        last_text
-    })
+    partial_report(
+        state,
+        provider,
+        config,
+        max_steps,
+        &last_text,
+        &last_tools,
+        cancel,
+        progress,
+    )
+}
+
+/// Called when the step budget ran out while the subagent was still calling
+/// tools: asks the model for a partial report without tools so the caller gets
+/// what was read instead of an empty answer, and falls back to the last
+/// progress note or tool calls when that request fails or returns nothing.
+#[allow(clippy::too_many_arguments)]
+fn partial_report(
+    state: &mut WorkerState,
+    provider: &Arc<dyn Provider>,
+    config: &Config,
+    max_steps: usize,
+    last_text: &str,
+    last_tools: &[String],
+    cancel: &CancelToken,
+    progress: Option<&dyn Fn(&str)>,
+) -> Result<String, String> {
+    if cancel.requested() {
+        return Err("cancelled".to_owned());
+    }
+    let notice = format!("[subagent reached the {max_steps}-step limit; partial report]\n");
+    if let Some(progress) = progress {
+        progress(&notice);
+    }
+    state.messages.push(Message::user(format!(
+        "You have used all {max_steps} steps. Do not call any tools. Reply now with a concise partial report of what you have found or read so far."
+    )));
+    let request = Request {
+        model: provider.model().to_owned(),
+        messages: state.messages.clone(),
+        tools: Vec::new(),
+        max_tokens: config.max_tokens,
+    };
+    let mut text = String::new();
+    match stream_step(provider, &request, cancel) {
+        Ok(events) => {
+            for event in events {
+                if let StreamEvent::Text(chunk) = event {
+                    if let Some(progress) = progress {
+                        progress(&chunk);
+                    }
+                    text.push_str(&chunk);
+                }
+            }
+        }
+        Err(_) if cancel.requested() => return Err("cancelled".to_owned()),
+        Err(_) => {}
+    }
+    if cancel.requested() {
+        return Err("cancelled".to_owned());
+    }
+    let raw = text;
+    let text = raw.trim();
+    if !text.is_empty() {
+        state.messages.push(Message::assistant(text.to_owned()));
+        if let Some(progress) = progress
+            && !raw.ends_with('\n')
+        {
+            progress("\n");
+        }
+        return Ok(format!("{notice}{text}"));
+    }
+    let mut report = format!("subagent stopped after {max_steps} steps before a final answer");
+    if !last_text.trim().is_empty() {
+        report.push_str("; last progress note:\n");
+        report.push_str(last_text.trim());
+    } else if !last_tools.is_empty() {
+        report.push_str("; last tool calls: ");
+        report.push_str(&last_tools.join(", "));
+    }
+    if let Some(progress) = progress {
+        progress(&report);
+        progress("\n");
+    }
+    state.messages.push(Message::assistant(report.clone()));
+    Ok(format!("{notice}{report}"))
 }
 
 fn stream_step(
@@ -835,8 +928,162 @@ mod tests {
             preloaded: "".to_owned(),
         })
         .unwrap();
-        assert_eq!(answer, "subagent stopped after 2 steps");
-        assert_eq!(handle.requests.lock().unwrap().len(), 2);
+        assert!(
+            answer.starts_with("[subagent reached the 2-step limit; partial report]\n"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("subagent stopped after 2 steps before a final answer"),
+            "{answer}"
+        );
+        assert!(answer.contains("read · a.txt"), "{answer}");
+        let requests = handle.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].tools.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_returns_partial_report_when_steps_run_out() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-subagent-partial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "data\n").unwrap();
+        let mut turns: Vec<Vec<StreamEvent>> =
+            (0..10).map(|i| tool_turn(&format!("c{i}"))).collect();
+        turns.push(vec![
+            StreamEvent::Text("partial findings: a.txt has data".to_owned()),
+            StreamEvent::Done,
+        ]);
+        let (provider, handle) = scripted(turns);
+        let answer = run(SubagentRequest {
+            prompt: "review a.txt".to_owned(),
+            provider: provider.clone(),
+            config: Config::default(),
+            root: root.to_path_buf(),
+            max_steps: 10,
+            preloaded: "".to_owned(),
+        })
+        .unwrap();
+        assert!(
+            answer.starts_with("[subagent reached the 10-step limit; partial report]\n"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("partial findings: a.txt has data"),
+            "{answer}"
+        );
+        let requests = handle.requests.lock().unwrap();
+        assert_eq!(requests.len(), 11);
+        assert!(requests[10].tools.is_empty());
+        let nudge = requests[10].messages.last().unwrap();
+        assert_eq!(nudge.role, "user");
+        assert!(nudge.content.contains("10 steps"), "{}", nudge.content);
+        assert!(
+            nudge.content.contains("partial report"),
+            "{}",
+            nudge.content
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_falls_back_to_the_last_progress_note_when_the_partial_request_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "tking-agent-subagent-partial-note-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "data\n").unwrap();
+        let (provider, _handle) = scripted(vec![vec![
+            StreamEvent::Text("checking a.txt".to_owned()),
+            StreamEvent::ToolCall(ToolCall {
+                id: "c1".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            }),
+            StreamEvent::Done,
+        ]]);
+        let answer = run(SubagentRequest {
+            prompt: "review a.txt".to_owned(),
+            provider: provider.clone(),
+            config: Config::default(),
+            root: root.to_path_buf(),
+            max_steps: 1,
+            preloaded: "".to_owned(),
+        })
+        .unwrap();
+        assert!(
+            answer.contains("subagent stopped after 1 steps before a final answer"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("last progress note:\nchecking a.txt"),
+            "{answer}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct CancelInPartialProvider {
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Provider for CancelInPartialProvider {
+        fn name(&self) -> &str {
+            "cancel-partial"
+        }
+
+        fn model(&self) -> &str {
+            "cancel-partial-model"
+        }
+
+        fn stream(
+            &self,
+            request: &Request,
+            on_event: &mut dyn FnMut(StreamEvent),
+            _cancel: &CancelToken,
+        ) -> Result<(), String> {
+            if request.tools.is_empty() {
+                self.cancel.store(true, Ordering::SeqCst);
+                on_event(StreamEvent::Text("half".to_owned()));
+                return Ok(());
+            }
+            on_event(StreamEvent::ToolCall(ToolCall {
+                id: "c1".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            }));
+            on_event(StreamEvent::Done);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancelling_during_the_partial_report_returns_cancelled() {
+        let root = background_root("partial-cancel");
+        std::fs::write(root.join("a.txt"), "data\n").unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn Provider> = Arc::new(CancelInPartialProvider {
+            cancel: Arc::clone(&flag),
+        });
+        let mut state = WorkerState::new(&root, "");
+        state.messages.push(Message::user("review"));
+        let cancel = CancelToken::flag(Arc::clone(&flag));
+        let err = run_loop(
+            &mut state,
+            &provider,
+            &Config::default(),
+            &root,
+            1,
+            &cancel,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -861,8 +1108,11 @@ mod tests {
             preloaded: "".to_owned(),
         })
         .unwrap();
-        assert_eq!(answer, "subagent stopped after 32 steps");
-        assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS);
+        assert!(
+            answer.contains("subagent stopped after 32 steps before a final answer"),
+            "{answer}"
+        );
+        assert_eq!(handle.requests.lock().unwrap().len(), MAX_STEPS + 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -918,6 +1168,38 @@ mod tests {
         assert!(output.contains("status: done"), "{output}");
         assert!(output.contains("bg answer"), "{output}");
         assert_eq!(background.agents_running(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_subagent_reports_partial_report_at_step_limit() {
+        let root = background_root("bg-partial");
+        let (provider, _handle) = scripted(vec![
+            tool_turn("c1"),
+            vec![
+                StreamEvent::Text("bg partial findings".to_owned()),
+                StreamEvent::Done,
+            ],
+        ]);
+        let agent = spawn_background(
+            SubagentRequest {
+                prompt: "review".to_owned(),
+                provider,
+                config: Config::default(),
+                root: root.clone(),
+                max_steps: 1,
+                preloaded: String::new(),
+            },
+            None,
+        );
+        let mut background = BackgroundTasks::default();
+        let id = background.register_agent(agent);
+        let event = wait_event(&mut background, Duration::from_secs(5)).expect("finished event");
+        assert_eq!(event.status, "done");
+        assert!(event.tail.contains("bg partial findings"), "{}", event.tail);
+        let output = background.agent_output(id).unwrap();
+        assert!(output.contains("partial report"), "{output}");
+        assert!(output.contains("bg partial findings"), "{output}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -55,6 +55,7 @@ impl Agent {
         let mut provider = task.provider.clone();
         let mut profile = task.profile.clone();
         let mut max_steps = task.max_steps;
+        let mut default_steps = subagent::DEFAULT_STEPS;
         let mut preloaded = String::new();
         if let Some(name) = task.category.as_deref() {
             let category = self
@@ -79,10 +80,13 @@ impl Agent {
             if max_steps.is_none() {
                 max_steps = category.max_steps;
             }
+            if is_review_category(name) {
+                default_steps = subagent::MAX_STEPS;
+            }
             preloaded = skills::preload_prompt(skills_dir, name, &category.skills)?;
         }
         let max_steps = max_steps
-            .unwrap_or(subagent::DEFAULT_STEPS)
+            .unwrap_or(default_steps)
             .clamp(1, subagent::MAX_STEPS);
         let provider = self.task_provider(provider.as_deref(), profile.as_deref())?;
         Ok(TaskPlan {
@@ -91,6 +95,13 @@ impl Agent {
             preloaded,
         })
     }
+}
+
+/// Review subagents read many files before they answer, so a category whose
+/// name mentions review defaults to the full step budget.
+fn is_review_category(name: &str) -> bool {
+    name.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| matches!(part.to_ascii_lowercase().as_str(), "review" | "reviewer"))
 }
 
 #[derive(Debug)]
