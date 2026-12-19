@@ -1,6 +1,6 @@
 # tking-agent: companion к плану `tking/docs/plans/agent-mode.md`
 
-Date: 2026-12-19. Status: **in progress** (A1 done, выпущен 0.10.0; A2 done в рабочей копии, релиз 0.11.0 — 2.8).
+Date: 2026-12-19. Status: **done** (A1 выпущен 0.10.0; A2 выпущен 0.11.0, `v0.11.0`).
 План tking-части: `tking/docs/plans/agent-mode.md`.
 
 Решения (утверждены): bridge API = **2**; fullscreen через
@@ -133,7 +133,9 @@ Date: 2026-12-19. Status: **in progress** (A1 done, выпущен 0.10.0; A2 do
 ## Порядок
 
 A1 — после `tking` 1.1–1.3; A2 — после `tking` 2.1–2.4.
-Релизы: `v0.10.0` (A1), `v0.11.0` (A2), индекс `extensions/index.json` в tking.
+Релизы: `v0.10.0` (A1), `v0.11.0` (A2: `agent-0.11.0.zip` sha256
+`d6757465c9b24f845ecb56d3d52accd73f29805f2fc69be07b2008d025c1172b`),
+индекс `extensions/index.json` в tking (agent 0.11.0, api 2, min_tking 0.14.0).
 
 ## Вне рамок
 
