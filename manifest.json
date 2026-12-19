@@ -1,9 +1,9 @@
 {
   "id": "agent",
   "name": "Agent",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "api": 2,
-  "min_tking": "0.13.0",
+  "min_tking": "0.14.0",
   "summary": "AI agent in the terminal with project instructions, memory, persistent shell and interactive TUI",
   "author": "boeing240",
   "homepage": "https://github.com/boeing240/tking-agent",
