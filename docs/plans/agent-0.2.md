@@ -1,7 +1,7 @@
 # Agent 0.2 — context, persistent shell, interactive TUI
 
-Date: 2026-12-16. Status: done — agent 0.2.0–0.3.0 и интеграция в tking
-0.12.0 выпущены, план закрыт (`docs/plans/agent-next.md`).
+Status: done, 2026-12-16. Agent 0.2.0–0.3.0 и интеграция в tking 0.12.0
+выпущены; план закрыт, см. `agent-next.md`.
 Repo: `boeing240/tking-agent`; Phase 2 также затронула `tking` (`crates/core`, `crates/app`).
 
 ## Goal

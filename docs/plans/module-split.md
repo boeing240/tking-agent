@@ -1,7 +1,6 @@
 # tking-agent: разбиение разросшихся модулей (P3-18)
 
-Date: 2026-12-18. Status: одобрен; P3-18a, P3-18b и P3-18c сделаны (2026-12-18),
-план закрыт.
+Status: done, 2026-12-18. P3-18a, P3-18b и P3-18c сделаны; план закрыт.
 Источник: долг P3-18 из `docs/plans/agent-0.8.md` (review M6 и L8 в
 `.omo/evidence/pinned-input-code-review-round3.md`, M2 в
 `.omo/evidence/t2-task-category-code-review.md` и L5 в

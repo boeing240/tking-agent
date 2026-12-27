@@ -1,7 +1,7 @@
 # tking-agent: сравнение с senpi/omo и что добавить
 
-Research, 2026-12-16. Status: closed — P0–P2 реализованы в 0.4.0–0.7.0
-(`docs/plans/agent-next.md`). Источник по tking-agent: `boeing240/tking-agent`
+Status: done, 2026-12-16. Research; P0–P2 реализованы в 0.4.0–0.7.0
+(`agent-next.md`). Источник по tking-agent: `boeing240/tking-agent`
 `v0.1.5` (`src/lib.rs`, `tools.rs`, `subagent.rs`, `config.rs`, `session.rs`,
 `mcp.rs`, `lsp.rs`, `bridge.rs`, `tui.rs`); по tking — ADR 0023,
 `crates/core/src/extension.rs`, `crates/dialog`.

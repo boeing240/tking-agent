@@ -1,6 +1,6 @@
 # tking-agent: companion к плану `tking/docs/plans/agent-mode.md`
 
-Date: 2026-12-19. Status: **done** (A1 выпущен 0.10.0; A2 выпущен 0.11.0, `v0.11.0`; 2.9 выпущен 0.11.1, `v0.11.1`).
+Status: done, 2026-12-19. A1 выпущен 0.10.0; A2 выпущен 0.11.0 (`v0.11.0`); 2.9 выпущен 0.11.1 (`v0.11.1`).
 План tking-части: `tking/docs/plans/agent-mode.md`.
 
 Решения (утверждены): bridge API = **2**; fullscreen через

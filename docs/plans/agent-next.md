@@ -1,6 +1,6 @@
 # Agent — QA 0.2/0.3 и оставшийся бэклог (P1–P2)
 
-Date: 2026-12-16. Status: approved; Phase 0 QA done 2026-12-16, A-QA1–A-QA3
+Status: done, 2026-12-16. Phase 0 QA done 2026-12-16, A-QA1–A-QA3
 shipped (`v0.3.1`–`v0.3.3`), P1-6a done (`tking-agent 5258168`), P1-6b done
 (`30422e5`), P1-10a done (`d0d5bd5`), P1-10b done (`3c0a649`), P1-9 done
 (`e365965`), `REL-0.4.0` shipped (`18fe7d9`, tag `v0.4.0`), `P1-8a` done

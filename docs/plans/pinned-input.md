@@ -1,6 +1,6 @@
 # Pinned input and model line, no flicker on typing
 
-Date: 2026-12-18. Status: done — released in agent 0.8.0 (`tking-agent 1617f01`,
+Status: done, 2026-12-18. Released in agent 0.8.0 (`tking-agent 1617f01`,
 release `68d79b4`, tag `v0.8.0`; review round 3 APPROVE/WATCH, no blockers).
 
 ## Goal

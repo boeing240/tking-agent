@@ -1,6 +1,6 @@
 # tking-agent: что дальше — пробелы 0.7.0 и план 0.8.0
 
-Date: 2026-12-17. Status: done — R1, R2, S1, S2, S3, U1, U2, U3, T1
+Status: done, 2026-12-17. R1, R2, S1, S2, S3, U1, U2, U3, T1
 и UI pinned-input (`docs/plans/pinned-input.md`) сделаны и выпущены в 0.7.3/0.8.0
 (`v0.8.0`, `tking-agent 68d79b4`); T2 `task {category}` (`tking-agent 3579b12`)
 и T3 MCP templates/prompts, LSP symbols/rename (`tking-agent f0cb789`)
