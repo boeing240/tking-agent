@@ -6,8 +6,8 @@
 ## Goal
 
 AI-агент для tking: `agent.exe` — расширение из каталога tking, TUI и
-agent-mode в панели. Последний релиз 0.11.1 (2026-12-19); каталог
-`tking/extensions/index.json` указывает на 0.11.1 (api 2, `min_tking` 0.14.0).
+agent-mode в панели. Последний релиз 0.11.2 (2026-12-27); каталог
+`tking/extensions/index.json` указывает на 0.11.2 (api 2, `min_tking` 0.14.0).
 
 ## Now
 
@@ -16,9 +16,9 @@ agent-mode в панели. Последний релиз 0.11.1 (2026-12-19); �
   (0.10.0–0.11.1).
 - Открытого плана нет; следующий шаг — новый план в `docs/plans/` из
   отложенного бэклога ([ROADMAP](ROADMAP.md)).
-- Для tking 0.14.4, фикс 2/3 (2026-12-27): `BridgeFrontend::apply` пишет
-  `cols/rows` из `Input::Resize` до очереди — `size()` и `Tui::resize()`
-  видят новый размер панели. Релиз 0.11.2 ещё не выпущен.
+- 0.11.2 выпущен 2026-12-27 (тег `v0.11.2`, `a7841b7`):
+  `BridgeFrontend::apply` пишет `cols/rows` из `Input::Resize` до очереди —
+  `size()` и `Tui::resize()` видят новый размер панели.
 - Связанные доки tking: `tking/docs/state.md`, протокол agent-mode —
   `tking/docs/plans/agent-mode.md`.
 

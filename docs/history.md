@@ -43,6 +43,8 @@ Decisions live in `docs/decisions/`; the current state lives in
 - [x] **0.11.0–0.11.1** (2026-12-19): `--agent-mode` over the pane bridge
   (`f965302`); partial subagent report at step limit and review categories
   default 32 (`b73fc53`).
+- [x] **0.11.2** (2026-12-27): agent-mode records pane resize in the bridge
+  frontend (`a7841b7`).
 
 ## 2026-12-27 — документация и планы
 
@@ -60,3 +62,18 @@ Decisions live in `docs/decisions/`; the current state lives in
 `the_frontend_reads_keys_paste_and_resize_from_the_inbox` проверяет
 `size() == (120, 40)` после resize. `cargo test --workspace` — 325 passed;
 fmt и clippy зелёные. Входит в релиз 0.11.2 (отдельный шаг).
+
+### 2026-12-27 — релиз tking-agent 0.11.2
+
+Коммит `a7841b718c152e4864cff9fefaf32bfcf7eeb1b3` (`chore: release 0.11.2`),
+`Cargo.toml`, `Cargo.lock` и `manifest.json` — 0.11.2. С 0.11.1 вошёл фикс
+agent-mode: `BridgeFrontend::apply` записывает `cols/rows` из
+`Input::Resize`, чтобы `size()` и `Tui::resize()` видели новый размер панели.
+
+Проверки на `a7841b7` (Windows 11 Pro 22631): `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+--workspace` — 325 + 2 passed, 0 failed; `cargo build --release --locked`.
+CI `release.yml` run `52135146907` на теге `v0.11.2` — success; релиз
+опубликован 2026-12-27T16:10:52Z. Ассет `agent-0.11.2.zip` (825889 байт,
+sha256 `2f4941e085574ea3dfa8d57bed09cc42d15b29211ad3e71cc6ad885f15515c22`);
+каталог `tking/extensions/index.json` обновлён на 0.11.2.

@@ -15,8 +15,9 @@ Ordered releases. Each one must leave the repository in a buildable state.
 | 0.9.0 | 2026-12-18 | done | task categories with skills, MCP templates/prompts, LSP symbols/rename |
 | 0.10.0 | 2026-12-18 | done | bridge api 2, `request_fullscreen`, `--fullscreen`, `/fullscreen` |
 | 0.11.0–0.11.1 | 2026-12-19 | done | `--agent-mode` over the pane bridge; partial subagent report at step limit, review categories default 32 |
+| 0.11.2 | 2026-12-27 | done | agent-mode records pane resize in `BridgeFrontend` so `size()` and `Tui::resize()` see the new panel dimensions |
 
-The extension catalog (`tking/extensions/index.json`) points at Agent 0.11.1.
+The extension catalog (`tking/extensions/index.json`) points at Agent 0.11.2.
 
 Release closures and their evidence are in [docs/history.md](history.md);
 the current position is in [docs/state.md](state.md).
