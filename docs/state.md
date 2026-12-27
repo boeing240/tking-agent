@@ -16,6 +16,9 @@ agent-mode в панели. Последний релиз 0.11.1 (2026-12-19); �
   (0.10.0–0.11.1).
 - Открытого плана нет; следующий шаг — новый план в `docs/plans/` из
   отложенного бэклога ([ROADMAP](ROADMAP.md)).
+- Для tking 0.14.4, фикс 2/3 (2026-12-27): `BridgeFrontend::apply` пишет
+  `cols/rows` из `Input::Resize` до очереди — `size()` и `Tui::resize()`
+  видят новый размер панели. Релиз 0.11.2 ещё не выпущен.
 - Связанные доки tking: `tking/docs/state.md`, протокол agent-mode —
   `tking/docs/plans/agent-mode.md`.
 
@@ -33,7 +36,8 @@ agent-mode в панели. Последний релиз 0.11.1 (2026-12-19); �
   батчи; SSE-декод — UTF-8 по строкам.
 - Agent-mode: `agent.frame`/`agent.input`/`agent.exit`; ввод только при
   `Running` (после hello); ключ `{key, mods, text, action, unshifted}`; см.
-  `tking/docs/plans/agent-mode.md`.
+  `tking/docs/plans/agent-mode.md`. `BridgeFrontend` обновляет `cols/rows`
+  в `apply()` при `Input::Resize`, иначе `size()` остаётся старым (80×24).
 - Субагенты: `isolate` — worktree `%LOCALAPPDATA%\tking-agent\worktrees\<id>`
   на ветке `tking-agent/<id>`; `merge` только при чистом main и том же
   `HEAD`; лимит шагов даёт `partial_report`; review-категории по умолчанию

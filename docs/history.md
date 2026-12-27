@@ -51,3 +51,12 @@ Decisions live in `docs/decisions/`; the current state lives in
 `docs/decisions/README.md` и индекс `docs/plans/README.md`; шапки всех планов
 — `Status: <active|done|superseded>, YYYY-MM-DD.`; планы `agent-capabilities`,
 `agent-0.2`, `agent-next` перенесены из tking (коммит `80fa59b`).
+
+### 2026-12-27 — размер панели в agent-mode (tking 0.14.4, фикс 2/3)
+
+`BridgeFrontend::apply` (`src/frontend.rs`) записывает `cols/rows` из
+`agent.input {kind:"resize"}` до возврата в очередь, чтобы `size()` и
+`Tui::resize()` видели новый размер панели. Тест
+`the_frontend_reads_keys_paste_and_resize_from_the_inbox` проверяет
+`size() == (120, 40)` после resize. `cargo test --workspace` — 325 passed;
+fmt и clippy зелёные. Входит в релиз 0.11.2 (отдельный шаг).

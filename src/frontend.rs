@@ -138,7 +138,13 @@ impl BridgeFrontend {
 
     fn apply(&mut self, params: &Value) {
         match apply_input(params) {
-            Ok(Some(input)) => self.pending.push_back(input),
+            Ok(Some(input)) => {
+                if let Input::Resize(cols, rows) = &input {
+                    self.cols = *cols;
+                    self.rows = *rows;
+                }
+                self.pending.push_back(input);
+            }
             Ok(None) => {}
             Err(err) => crate::debug_log(&format!("agent.input: {err}")),
         }
@@ -707,6 +713,11 @@ mod tests {
         assert_eq!(
             frontend.poll(Duration::from_millis(50)),
             Some(Input::Resize(120, 40))
+        );
+        assert_eq!(
+            frontend.size(),
+            (120, 40),
+            "a resize input updates the size the TUI draws at"
         );
         assert_eq!(frontend.poll(Duration::ZERO), None);
         assert!(!frontend.is_closed());
